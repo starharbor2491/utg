@@ -309,7 +309,7 @@ interface Wreck {
   cls: VehicleClass; seed: number; emitWorld: Vec3[];
 }
 const WRECK_POOL_MAX = 10, WRECK_LIFETIME = 75, BURN_TIME = 2.5, HEAT_TIME = 25;
-const HULL_MASS: Record<VehicleClass, number> = { normal: 42, heavy: 58, ifv: 33, humvee: 11, rocket: 15, support: 15, aa: 18, littlebird: 5, apache: 9 };
+const HULL_MASS: Record<VehicleClass, number> = { normal: 42, heavy: 58, ifv: 33, humvee: 11, rocket: 15, support: 15, aa: 18, littlebird: 5, apache: 9, f22: 14 };
 
 export class DestructionManager {
   private readonly scene: Entity;
@@ -539,7 +539,7 @@ export class DestructionManager {
   }
 
   public async prewarmWrecksAndVehicles(app: AppBase, scene: Entity, camera: Entity, assets: LoadedGameAssets): Promise<void> {
-    const classes: VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache'];
+    const classes: VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache', 'f22'];
     const warm = group('shader_prewarm', scene);
     let slot = 0;
     for (const cls of classes) for (const team of ['blue', 'red'] as Team[]) {

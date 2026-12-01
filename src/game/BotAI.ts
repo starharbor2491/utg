@@ -48,6 +48,7 @@ function idealOrbitDistForClass(cls: VehicleClass): number {
   if (cls === 'humvee') return 125;
   if (cls === 'littlebird') return 145;
   if (cls === 'apache') return 185;
+  if (cls === 'f22') return 260;
   return 96;
 }
 
@@ -591,6 +592,8 @@ export class BotAIManager {
         intent.fireMG = false;
         intent.deployFlare = false;
         intent.flightYaw = undefined;
+        intent.flightAimPitch = undefined;
+        intent.highAlpha = false;
         intent.flightPitchDelta = undefined;
         intent.flightRollDelta = undefined;
         intent.collectiveAdjust = undefined;
@@ -736,9 +739,50 @@ export class BotAIManager {
       }
 
       // ---------------------------------------------------------------------
-      // Aircraft Bot Flight Autopilot (Little Bird & Apache)
+      // Fixed-Wing Fighter Jet Bot Autopilot (F-22 Raptor)
       // ---------------------------------------------------------------------
-      if (bot.stats.drive === 'air') {
+      if (bot.stats.airModel === 'jet') {
+        const airState = bot as unknown as { flightThrottle?: number };
+        const curThr = airState.flightThrottle ?? 0;
+        const jetLim = world.worldHalfSize - 95;
+        let goalX = brain.advanceX;
+        let goalZ = brain.advanceZ;
+        if (target) {
+          const ideal = idealOrbitDistForClass(bot.stats.vehicleClass);
+          const orbitAng = wrapAnglePi(Math.atan2(bot.position.x - target.position.x, bot.position.z - target.position.z) + brain.orbitSign * 0.72);
+          goalX = target.position.x + Math.sin(orbitAng) * ideal;
+          goalZ = target.position.z + Math.cos(orbitAng) * ideal;
+        } else {
+          const adx = brain.advanceX - bot.position.x;
+          const adz = brain.advanceZ - bot.position.z;
+          if (adx * adx + adz * adz < 110 * 110) {
+            this._pickAdvanceWaypoint(brain, bot, world);
+            goalX = brain.advanceX;
+            goalZ = brain.advanceZ;
+          }
+        }
+        goalX = clamp(goalX, -jetLim, jetLim);
+        goalZ = clamp(goalZ, -jetLim, jetLim);
+        const gdx = goalX - bot.position.x;
+        const gdz = goalZ - bot.position.z;
+        const desiredYaw = Math.atan2(gdx, gdz);
+        const yawErr = Math.abs(wrapAnglePi(desiredYaw - bot.hullYaw));
+        const hNow = world.getHeightAt(bot.position.x, bot.position.z) + (world.getWaterDepthAt?.(bot.position.x, bot.position.z) ?? 0);
+        const targetAlt = hNow + 82 + brain.seed * 26;
+        const altErr = targetAlt - bot.position.y;
+        intent.flightYaw = desiredYaw;
+        intent.flightAimPitch = clamp(altErr * 0.016, -0.32, 0.42);
+        intent.highAlpha = yawErr > 1.25 && bot.position.y > hNow + 35;
+        const desThr = bot.position.y < hNow + 25 ? 1.0 : yawErr > 1.1 ? 0.52 : 0.72;
+        intent.collectiveAdjust = clamp((desThr - curThr) / Math.max(0.05, safeDt * 0.85), -1, 1);
+        intent.throttle = 0;
+        intent.steer = 0;
+        intent.brake = false;
+        intent.flightPitchDelta = undefined;
+        intent.flightRollDelta = undefined;
+      } else if (bot.stats.drive === 'air') {
+        intent.flightAimPitch = undefined;
+        intent.highAlpha = false;
         const airState = bot as unknown as { hullTilt?: { x: number; z: number }; flightThrottle?: number };
         const curPitch = airState.hullTilt?.x ?? 0;
         const curRoll = airState.hullTilt?.z ?? 0;
@@ -809,6 +853,8 @@ export class BotAIManager {
         intent.collectiveAdjust = clamp((desThrottle - curCol) / Math.max(0.04, safeDt * 0.9), -1, 1);
       } else if (brain.unstuckTimer > 0) {
         intent.flightYaw = undefined;
+        intent.flightAimPitch = undefined;
+        intent.highAlpha = false;
         intent.flightPitchDelta = undefined;
         intent.flightRollDelta = undefined;
         intent.collectiveAdjust = undefined;
@@ -818,6 +864,8 @@ export class BotAIManager {
         intent.brake = false;
       } else {
         intent.flightYaw = undefined;
+        intent.flightAimPitch = undefined;
+        intent.highAlpha = false;
         intent.flightPitchDelta = undefined;
         intent.flightRollDelta = undefined;
         intent.collectiveAdjust = undefined;
@@ -952,6 +1000,14 @@ export class BotAIManager {
 
       this._aimPoint.addScaled(this._wanderRight, lateralSpread);
       this._aimPoint.y += verticalSpread;
+      // Enemy AI bots intentionally miss the human player on purpose (cinematic near-misses)
+      if (target.isHuman) {
+        const missSide = Math.sin(this.clock * 1.25 + brain.seed * 19) >= 0 ? 1 : -1;
+        const missLat = Math.max(9.5, distToTarget * 0.068) * missSide;
+        const missVert = 3.2 + 2.2 * Math.cos(this.clock * 1.65 + brain.seed * 7);
+        this._aimPoint.addScaled(this._wanderRight, missLat);
+        this._aimPoint.y += missVert;
+      }
       intent.aimPoint.copy(this._aimPoint);
 
       // Line-of-Sight check from muzzle to target center of mass (<=10 Hz per bot, staggered)
@@ -1002,10 +1058,10 @@ export class BotAIManager {
 
       if (bot.stats.salvoSize) {
         const seekerLocked = Boolean(bot.seekerLock?.locked);
-        const maxMissileRange = cls === 'aa' ? 620 : bot.stats.drive === 'air' ? 520 : 420;
+        const maxMissileRange = cls === 'f22' ? 680 : cls === 'aa' ? 620 : bot.stats.drive === 'air' ? 520 : 420;
         const guidedBand = distToTarget > 55 && distToTarget < maxMissileRange;
         const pointBlank = !dualWeapon && distToTarget >= 40 && distToTarget < 120;
-        const boreLimit = dualWeapon ? 0.24 : 0.05;
+        const boreLimit = cls === 'f22' ? 0.32 : dualWeapon ? 0.24 : 0.05;
         const lockNeed = cls === 'aa' || bot.stats.drive === 'air' ? 1.1 : 2.2;
         intent.fireCannon =
           losClear &&

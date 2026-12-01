@@ -1,8 +1,8 @@
 import { Peer, type DataConnection } from 'peerjs';
 import type { VehicleClass } from './types';
 
-export const DUEL_CLASSES: readonly VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache'];
-const PREFIX = 'utg-duel-v3-';
+export const DUEL_CLASSES: readonly VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache', 'f22'];
+const PREFIX = 'utg-duel-v4-';
 const READY = 5, LOBBY = 6, ACK_START = 7, START = 8;
 const COUNTDOWN_MS = 3000;
 const ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';

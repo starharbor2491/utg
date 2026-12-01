@@ -11,7 +11,7 @@
  * - Armour is in mm per face: front / side / rear / top / bottom.
  */
 
-export type DamageClass = 'normal' | 'heavy' | 'ifv' | 'humvee' | 'rocket' | 'support' | 'aa' | 'littlebird' | 'apache';
+export type DamageClass = 'normal' | 'heavy' | 'ifv' | 'humvee' | 'rocket' | 'support' | 'aa' | 'littlebird' | 'apache' | 'f22';
 
 export type ModuleId =
   | 'engine'
@@ -305,6 +305,20 @@ export const DAMAGE_LAYOUTS: Record<DamageClass, ClassDamageLayout> = {
       { id: 'gunner', crew: 'gunner', boxes: [nx(0.34, 0.38, 0.83, 0.66, 0.70, 0.94)] },
       { id: 'gun', boxes: [nx(0, 0, 0, 1, 1, 1, TURRET, EXT)] },
       { id: 'launcher', boxes: [nx(0, 0.32, 0.44, 0.24, 0.64, 0.71, HULL, EXT), nx(0.76, 0.32, 0.44, 1, 0.64, 0.71, HULL, EXT)] },
+    ],
+  },
+  f22: {
+    softSkin: true,
+    integrityScale: 1.25,
+    hullArmor: { front: 20, side: 16, rear: 14, top: 14, bottom: 16 },
+    turretArmor: { front: 16, side: 14, rear: 12, top: 12, bottom: 12 },
+    modules: [
+      { id: 'engine', boxes: [nx(0.34, 0.25, 0.04, 0.66, 0.68, 0.42)] },
+      { id: 'fuel', boxes: [nx(0.36, 0.28, 0.42, 0.64, 0.64, 0.66)] },
+      { id: 'driver', crew: 'driver', boxes: [nx(0.42, 0.46, 0.68, 0.58, 0.86, 0.86)] },
+      { id: 'gunner', crew: 'gunner', boxes: [nx(0.42, 0.34, 0.58, 0.58, 0.66, 0.72)] },
+      { id: 'gun', boxes: [nx(0.56, 0.36, 0.56, 0.72, 0.62, 0.78, HULL, EXT)] },
+      { id: 'launcher', boxes: [nx(0.34, 0.14, 0.38, 0.66, 0.36, 0.66, HULL, EXT)] },
     ],
   },
 };

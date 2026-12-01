@@ -32,6 +32,7 @@ export class PlayerController {
    *  the vehicle brakes, and the camera sits at the drone. */
   public droneMode = false;
   private aircraftControls = false;
+  private jetControls = false;
   private flightPitchDelta = 0;
   private flightRollDelta = 0;
   public fpvCamPos: Vec3 | null = null;
@@ -437,7 +438,12 @@ export class PlayerController {
     if (this.aircraftControls && playerTank.stats.drive !== 'air') {
       this._cameraPitch = clamp(this._cameraPitch, this._sniperZoom ? -0.34 : -0.48, this._sniperZoom ? 0.46 : 0.62);
     }
+    const wasJet = this.jetControls;
     this.aircraftControls = playerTank.stats.drive === 'air';
+    this.jetControls = playerTank.stats.airModel === 'jet';
+    if (this.jetControls && !wasJet) {
+      this._cameraPitch = 0.18;
+    }
     const flightPitchDelta = this.flightPitchDelta;
     const flightRollDelta = this.flightRollDelta;
     this.flightPitchDelta = this.flightRollDelta = 0;
@@ -450,11 +456,12 @@ export class PlayerController {
     if (!this.initialized) {
       this.initialized = true;
       this._cameraYaw = playerTank.hullYaw;
-      this._cameraPitch = this.aircraftControls ? 0 : -0.05;
+      this._cameraPitch = this.jetControls ? 0.18 : this.aircraftControls ? 0 : -0.05;
       this.followPivot.copy(playerTank.position);
     } else if (this.followPivot.distanceSq(playerTank.position) > 25 * 25) {
       this.followPivot.copy(playerTank.position);
       this._cameraYaw = playerTank.hullYaw;
+      if (this.jetControls) this._cameraPitch = 0.18;
     } else {
       const followAlpha = 1 - Math.exp(-14.5 * safeDt);
       this.followPivot.lerp(this.followPivot, playerTank.position, followAlpha);
@@ -501,7 +508,7 @@ export class PlayerController {
         this.followPivot.z
       );
 
-      const dist = freeLook ? Math.max(7, this.tpDistance) : this.tpDistance;
+      const dist = (freeLook ? Math.max(7, this.tpDistance) : this.tpDistance) + (this.jetControls ? 5.5 : 0);
       this._baseCamPos.copy(this._anchor).addScaled(this._lookDir, -dist);
       if (!freeLook && !this.aircraftControls) this._baseCamPos.y += 1.85 + this._lookDir.y * dist * 0.22;
 
@@ -643,16 +650,36 @@ export class PlayerController {
     const left = this.keysDown.has('KeyA') || this.keysDown.has('ArrowLeft') ? 1 : 0;
     const right = this.keysDown.has('KeyD') || this.keysDown.has('ArrowRight') ? 1 : 0;
 
-    this.intent.throttle = fwd - rev;
-    this.intent.steer = left - right;
-    this.intent.brake = !this.aircraftControls && this.keysDown.has('KeyX');
-    this.intent.flightYaw = this.aircraftControls ? this._cameraYaw : undefined;
-    this.intent.flightPitchDelta = this.aircraftControls && this.pointerLocked && !freeLook ? flightPitchDelta : undefined;
-    this.intent.flightRollDelta = this.aircraftControls && this.pointerLocked && !freeLook ? flightRollDelta : undefined;
-    this.intent.collectiveAdjust = this.aircraftControls
-      ? Number(this.keysDown.has('ShiftLeft') || this.keysDown.has('ShiftRight')) -
-        Number(this.keysDown.has('ControlLeft') || this.keysDown.has('ControlRight'))
-      : undefined;
+    if (this.jetControls) {
+      // Fighter jets: W/S control throttle, ArrowUp/ArrowDown direct pitch, A/D roll/turn,
+      // mouse cursor orients flight heading/pitch, Shift engages High-Alpha maneuvers.
+      const wDown = Number(this.keysDown.has('KeyW'));
+      const sDown = Number(this.keysDown.has('KeyS'));
+      const upArr = Number(this.keysDown.has('ArrowUp'));
+      const downArr = Number(this.keysDown.has('ArrowDown'));
+      this.intent.throttle = upArr - downArr;
+      this.intent.steer = left - right;
+      this.intent.brake = false;
+      this.intent.flightYaw = this._cameraYaw;
+      this.intent.flightAimPitch = this._cameraPitch;
+      this.intent.flightPitchDelta = undefined;
+      this.intent.flightRollDelta = this.pointerLocked && !freeLook ? flightRollDelta : undefined;
+      this.intent.collectiveAdjust = wDown - sDown;
+      this.intent.highAlpha = this.keysDown.has('ShiftLeft') || this.keysDown.has('ShiftRight');
+    } else {
+      this.intent.throttle = fwd - rev;
+      this.intent.steer = left - right;
+      this.intent.brake = !this.aircraftControls && this.keysDown.has('KeyX');
+      this.intent.flightYaw = this.aircraftControls ? this._cameraYaw : undefined;
+      this.intent.flightAimPitch = undefined;
+      this.intent.highAlpha = false;
+      this.intent.flightPitchDelta = this.aircraftControls && this.pointerLocked && !freeLook ? flightPitchDelta : undefined;
+      this.intent.flightRollDelta = this.aircraftControls && this.pointerLocked && !freeLook ? flightRollDelta : undefined;
+      this.intent.collectiveAdjust = this.aircraftControls
+        ? Number(this.keysDown.has('ShiftLeft') || this.keysDown.has('ShiftRight')) -
+          Number(this.keysDown.has('ControlLeft') || this.keysDown.has('ControlRight'))
+        : undefined;
+    }
     this.intent.aimPoint.copy(this.commanderAimWorld);
     // Handle [1], [2], or [Q] shell / belt slot toggle
     if (this.pendingShellSlot !== null) {

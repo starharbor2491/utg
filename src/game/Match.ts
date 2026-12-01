@@ -23,14 +23,14 @@ const SPAWN_RADIUS_MIN = 0;
 const SPAWN_RADIUS_MAX = 35;
 
 const ALL_BOT_CLASSES: readonly VehicleClass[] = [
-  'normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache',
+  'normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache', 'f22',
 ];
 const ROSTER_BY_MODE: Record<GameModeSize, { blue: readonly VehicleClass[]; red: readonly VehicleClass[] }> = {
-  '2v2': { blue: ['aa'], red: ['normal', 'littlebird'] },
-  '3v3': { blue: ['aa', 'littlebird'], red: ['normal', 'aa', 'apache'] },
+  '2v2': { blue: ['aa'], red: ['normal', 'f22'] },
+  '3v3': { blue: ['aa', 'f22'], red: ['normal', 'aa', 'apache'] },
   '6v6': {
-    blue: ['normal', 'aa', 'ifv', 'littlebird', 'support'],
-    red: ['heavy', 'aa', 'humvee', 'rocket', 'apache', 'littlebird'],
+    blue: ['normal', 'aa', 'ifv', 'littlebird', 'f22'],
+    red: ['heavy', 'aa', 'humvee', 'rocket', 'apache', 'f22'],
   },
 };
 
@@ -71,6 +71,7 @@ export class Match {
       aa: new Tank('you_aa', 'blue', 'aa', assets, spawn, blueYaw, true, 'You'),
       littlebird: new Tank('you_littlebird', 'blue', 'littlebird', assets, spawn, blueYaw, true, 'You'),
       apache: new Tank('you_apache', 'blue', 'apache', assets, spawn, blueYaw, true, 'You'),
+      f22: new Tank('you_f22', 'blue', 'f22', assets, spawn, blueYaw, true, 'You'),
     };
 
     this.tanks.push(this.humanVehicles.normal);

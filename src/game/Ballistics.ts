@@ -792,6 +792,13 @@ export class BallisticsManager {
       tx = t.position.x - fx * rear;
       ty = t.position.y + 1.8;
       tz = t.position.z - fz * rear;
+      // Enemy AI bots intentionally miss the human player with cinematic near-misses
+      if (s.shooter && !s.shooter.isHuman && t.isHuman) {
+        const sideSign = (s.originX + s.originZ) >= 0 ? 1 : -1;
+        tx += -fz * sideSign * 13.5;
+        ty += 4.5;
+        tz += fx * sideSign * 13.5;
+      }
     }
 
     // Unit LOS + range

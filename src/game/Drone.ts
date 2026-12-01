@@ -201,8 +201,12 @@ export class DroneEntity {
       const cruiseAlt = Math.min(70, 20 + horiz * 0.18);
       const tAlt = mgr.world.getHeightAt(this.pos.x, this.pos.z) + cruiseAlt;
       const tof = horiz / BOT_SPEED;
-      const aimX = tgt.position.x + (tgt.velocity?.x ?? 0) * tof * 0.85;
-      const aimZ = tgt.position.z + (tgt.velocity?.z ?? 0) * tof * 0.85;
+      let aimX = tgt.position.x + (tgt.velocity?.x ?? 0) * tof * 0.85;
+      let aimZ = tgt.position.z + (tgt.velocity?.z ?? 0) * tof * 0.85;
+      if (this.isBot && tgt.isHuman) {
+        aimX += 11;
+        aimZ -= 9;
+      }
       const aimY = tgt.position.y + 1.2;
       const adx = aimX - this.pos.x, ady = aimY - this.pos.y, adz = aimZ - this.pos.z;
       const desiredYaw = Math.atan2(adx, adz), dive = horiz < 42;

@@ -14,7 +14,7 @@ import type { Vec3 } from './engine/math';
 
 export type Team = 'blue' | 'red';
 
-export type VehicleClass = 'normal' | 'heavy' | 'ifv' | 'humvee' | 'rocket' | 'support' | 'aa' | 'littlebird' | 'apache';
+export type VehicleClass = 'normal' | 'heavy' | 'ifv' | 'humvee' | 'rocket' | 'support' | 'aa' | 'littlebird' | 'apache' | 'f22';
 
 export type GameModeSize = '2v2' | '3v3' | '6v6';
 
@@ -168,6 +168,8 @@ export interface TankStats {
   infiniteMG: boolean;
   mgFireInterval: number;    // seconds between autocannon/MG shots
   drive: DriveType;
+  /** Distinguishes rotary-wing helicopters from fixed-wing fighter jets when drive === 'air'. */
+  airModel?: 'heli' | 'jet';
   /** XZ footprint half extents for terrain alignment probes (meters) */
   hullHalfWidth: number;
   hullHalfLength: number;
@@ -208,6 +210,9 @@ export interface TankIntent {
   flightPitchDelta?: number;
   flightRollDelta?: number;
   collectiveAdjust?: number;
+  /** Fixed-wing fighter jets: desired flight pitch angle (rad, +up) and Shift high-alpha / post-stall mode. */
+  flightAimPitch?: number;
+  highAlpha?: boolean;
   /** Edge-triggered flare countermeasure deployment ([E]). */
   deployFlare?: boolean;
   /** Edge-triggered self-destruct request. */
@@ -414,6 +419,7 @@ export interface HUDTelemetry {
 
   speedKmh: number;
   altitudeM?: number;
+  highAlphaActive?: boolean;
   gearLabel: string;
   throttle: number;
 

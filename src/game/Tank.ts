@@ -350,6 +350,53 @@ const APACHE_MISSILE: ShellSpec = {
   directDamage: 520, splashDamage: 320, splashRadius: 12, penMm: 200, explosionScale: 1.8,
   dispersionRad: 0.055, moduleDamage: { slug: 0.85, spall: 0.26, spallCount: 9 },
 };
+const F22_AIM_GUIDANCE = {
+  seekerConeDeg: 70,
+  lockTime: 0.28,
+  navGain: 5.0,
+  maxAccel: 155,
+  boostDelay: 0.06,
+  maxRange: 880,
+  decoyable: true,
+} as const;
+const F22_MISSILE: ShellSpec = {
+  ...SAM_SHELLS[0],
+  id: 'f22_aim',
+  shortCode: '6× AIM',
+  displayName: 'AIM-9X / AIM-120',
+  muzzleSpeed: 165,
+  directDamage: 460,
+  splashDamage: 280,
+  splashRadius: 9,
+  proximityRadius: 6.5,
+  penMm: 360,
+  explosionScale: 1.35,
+  dispersionRad: 0.004,
+  rocket: { burnTime: 2.2, thrustAccel: 220 },
+  guidance: F22_AIM_GUIDANCE,
+  moduleDamage: { slug: 1.2, spall: 0.38, spallCount: 12 },
+  tracerColorRGB: [6.5, 8.8, 10.0],
+  trailScale: 0.72,
+  trailBright: 0.75,
+};
+const F22_VULCAN: ShellSpec = {
+  id: 'f22_vulcan',
+  shortCode: '20MM M61',
+  displayName: 'M61A2 20MM VULCAN',
+  muzzleSpeed: 1050,
+  directDamage: 34,
+  splashDamage: 18,
+  splashRadius: 3.5,
+  proximityRadius: 3.5,
+  penetrationDepth: 1.6,
+  penMm: 48,
+  moduleDamage: { slug: 0.62, spall: 0.18, spallCount: 4 },
+  spallCount: 5,
+  spallWeight: 0.34,
+  explosionScale: 0.32,
+  tracerColorRGB: [9.5, 6.8, 2.4],
+  dispersionRad: 0.006,
+};
 
 export const TANK_STATS: Record<VehicleClass, TankStats> = {
   normal: {
@@ -606,7 +653,7 @@ export const TANK_STATS: Record<VehicleClass, TankStats> = {
       dispersionRad: 0.01,
     }],
     hitRadius: 1.31, collisionRadius: 1.18,
-    drive: 'air', hullHalfWidth: 0.94, hullHalfLength: 1.5,
+    drive: 'air', airModel: 'heli', hullHalfWidth: 0.94, hullHalfLength: 1.5,
     flareCapacity: 8, flareCooldown: 6,
   },
   apache: {
@@ -629,8 +676,27 @@ export const TANK_STATS: Record<VehicleClass, TankStats> = {
       moduleDamage: { slug: 0.90, spall: 0.24, spallCount: 4 }, tracerColorRGB: [9, 5.5, 2],
     }],
     hitRadius: 2.25, collisionRadius: 2.1,
-    drive: 'air', hullHalfWidth: 1.1, hullHalfLength: 2.5,
+    drive: 'air', airModel: 'heli', hullHalfWidth: 1.1, hullHalfLength: 2.5,
     flareCapacity: 10, flareCooldown: 6,
+  },
+  f22: {
+    vehicleClass: 'f22',
+    displayName: 'F-22 RAPTOR',
+    maxForwardSpeed: 125, maxReverseSpeed: 0,
+    forwardAccel: 46, reverseAccel: 22, brakeDecel: 28,
+    hullTurnRate: 2.8, turretTurnRate: 6.5, gunElevateRate: 6.0,
+    gunMinPitch: -0.22, gunMaxPitch: 0.22,
+    hasMainCannon: true, hasCoaxMG: true, infiniteMG: false,
+    cannonReloadTime: 10, mgFireInterval: 0.045, recoilImpulse: 0.015,
+    salvoSize: 6, salvoInterval: 0.30,
+    shellMuzzleSpeed: F22_MISSILE.muzzleSpeed,
+    shellDirectDamage: F22_MISSILE.directDamage,
+    shellSplashDamage: F22_MISSILE.splashDamage,
+    shellSplashRadius: F22_MISSILE.splashRadius,
+    shells: [F22_MISSILE, F22_VULCAN],
+    hitRadius: 2.55, collisionRadius: 2.35,
+    drive: 'air', airModel: 'jet', hullHalfWidth: 1.9, hullHalfLength: 4.5,
+    flareCapacity: 12, flareCooldown: 5,
   },
 };
 
@@ -767,7 +833,9 @@ export class Tank implements TankEntity {
   public readonly hullTilt = { x: 0, y: 0, z: 0 };
   public rotorAngle = 0;
   public flightThrottle = 0;
+  public highAlphaActive = false;
   private hasLiftedOff = false;
+  private jetVaporAccum = 0;
 
   public flaresLeft = 0;
   public flareCooldown = 0;
@@ -980,6 +1048,7 @@ export class Tank implements TankEntity {
     }
     if (this.stats.drive === 'air') {
       this.rig.spinRotors?.(dt * (0.42 + this.flightThrottle * 0.7));
+      if (this.stats.airModel === 'jet') this.rig.articulate?.(this.flightThrottle);
     } else {
       this.rig.spinRotors?.(dt);
       if (this.rig.wheels.length > 0 && Math.abs(this.speed) > 0.05) {
@@ -990,7 +1059,7 @@ export class Tank implements TankEntity {
         for (const track of this.rig.tracks ?? []) track.advance(this.speed * dt);
       }
     }
-    this.rig.articulate?.(this.gunPitch);
+    if (this.stats.airModel !== 'jet') this.rig.articulate?.(this.gunPitch);
   }
 
   /** Rocket pods: rounds remaining in the current pod (0 once empty until reload finishes). */
@@ -1177,14 +1246,15 @@ export class Tank implements TankEntity {
         this.extinguisherDone = true;
         if (Math.random() < FIRE_EXTINGUISH_CHANCE) this.fireT = 0;
       }
+      const fireScale = this.isHuman ? 0.5 : 1;
       for (const rt of this.modules.values()) {
         if (rt.integrity <= 0) continue;
         const isHullCrew = rt.crew !== null && rt.boxes[0]?.part === 'hull';
         if (rt.id === 'engine' || isHullCrew) {
-          this._damageModule(rt.id, FIRE_DPS_HULL * safeDt);
+          this._damageModule(rt.id, FIRE_DPS_HULL * fireScale * safeDt);
         }
       }
-      this.cookOffAccum += safeDt * (this.firePropellant ? FIRE_COOKOFF_PROPELLANT_PER_S : FIRE_COOKOFF_PER_S);
+      this.cookOffAccum += safeDt * fireScale * (this.firePropellant ? FIRE_COOKOFF_PROPELLANT_PER_S : FIRE_COOKOFF_PER_S);
       if (this.cookOffAccum >= 1 && this.alive) {
         this.cookOffAccum -= 1;
         const ammo = this.modules.get('ammo');
@@ -1272,7 +1342,11 @@ export class Tank implements TankEntity {
     }
 
     if (airborne) {
-      this.stepFlight(safeDt, intent, world, mobilityMult, driverOut, mst('engine') === 'destroyed', callbacks?.onCrashExplosion);
+      if (this.stats.airModel === 'jet') {
+        this.stepJetFlight(safeDt, intent, world, mobilityMult, driverOut, mst('engine') === 'destroyed', callbacks?.onCrashExplosion, callbacks?.onTrackDust);
+      } else {
+        this.stepFlight(safeDt, intent, world, mobilityMult, driverOut, mst('engine') === 'destroyed', callbacks?.onCrashExplosion);
+      }
       if (!this.alive) return;
     } else {
     this.rig.spinRotors?.(safeDt);
@@ -1429,7 +1503,7 @@ export class Tank implements TankEntity {
     if (intent) {
       this.updateTurretAndGunAim(intent.aimPoint, safeDt);
     }
-    this.rig.articulate?.(this.gunPitch);
+    if (this.stats.airModel !== 'jet') this.rig.articulate?.(this.gunPitch);
 
     const recoilSpringK = 95;
     const recoilDamp = 16;
@@ -1616,6 +1690,211 @@ export class Tank implements TankEntity {
     this.speed = Math.hypot(v.x, v.z);
     this.root.setLocalPosition(p);
     setLocalEulerRad(this.root, 0, this.hullYaw, 0);
+  }
+
+  /**
+   * Fixed-wing 5th-gen fighter jet flight model (F-22 Raptor).
+   * - W/S adjust throttle (collectiveAdjust).
+   * - Cursor orientation (flightYaw / flightAimPitch) or keyboard A/D/arrows steer pitch, yaw, and coordinated bank.
+   * - Shift engages 2D thrust-vectoring High-Alpha (post-stall Cobra / J-turn) mode: 2.5x nose rotation authority
+   *   and loose aerodynamic velocity coupling so the jet can whip its nose 75°+ off its flight path.
+   */
+  private stepJetFlight(
+    dt: number,
+    intent: TankIntent | null,
+    world: TerrainQuery,
+    mobility: number,
+    pilotOut: boolean,
+    engineOut: boolean,
+    onCrashExplosion?: (pos: Vec3) => void,
+    onVapor?: (pos: Vec3, intensity01: number) => void
+  ): void {
+    const minThrottle = this.hasLiftedOff ? 0.22 : 0;
+    if (!pilotOut && intent?.collectiveAdjust) {
+      this.flightThrottle = clamp(this.flightThrottle + intent.collectiveAdjust * dt * 0.85, minThrottle, 1);
+    } else if (this.hasLiftedOff && this.flightThrottle < minThrottle) {
+      this.flightThrottle = minThrottle;
+    }
+
+    const p = this.position;
+    const v = this.velocity;
+    const pose = this.hullTilt;
+    const waterDepth = world.getWaterDepthAt?.(p.x, p.z) ?? 0;
+    const ground = world.getHeightAt(p.x, p.z) + waterDepth;
+    if (p.y > ground + 3.2) this.hasLiftedOff = true;
+
+    const control = pilotOut || engineOut ? 0 : Math.sqrt(mobility);
+    const highAlpha = Boolean(intent?.highAlpha && this.hasLiftedOff && control > 0.2);
+    this.highAlphaActive = highAlpha;
+
+    // 1. Nose Orientation: Mouse aim + A/D keyboard roll/steering + Arrow pitch + Shift high-alpha boost
+    const yawRateCap = (highAlpha ? 3.8 : 1.75) * control;
+    const pitchRateCap = (highAlpha ? 4.4 : 2.15) * control;
+    const rollRateCap = (highAlpha ? 5.0 : 3.6) * control;
+
+    const kbRoll = -(intent?.steer ?? 0); // A (+1 steer) rolls left (-z), D (-1 steer) rolls right (+z)
+    const kbPitch = intent?.throttle ?? 0; // ArrowUp/Down direct pitch when provided
+    const hasManualRoll = Math.abs(kbRoll) > 0.05 || Math.abs(intent?.flightRollDelta ?? 0) > 0.0005;
+
+    let yawDelta = 0;
+    if (intent?.flightYaw !== undefined && control > 0) {
+      const yawErr = wrapAnglePi(intent.flightYaw - this.hullYaw);
+      const yawResp = highAlpha ? 6.8 : 3.4;
+      yawDelta = clamp(yawErr * (1 - Math.exp(-yawResp * dt)), -yawRateCap * dt, yawRateCap * dt);
+      this.hullYaw = wrapAnglePi(this.hullYaw + yawDelta);
+      // Coordinated auto-bank into cursor turns when airborne (yields to explicit A/D roll)
+      if (this.hasLiftedOff && !hasManualRoll) {
+        const targetBank = clamp(-yawErr * (highAlpha ? 1.1 : 1.55), -1.18, 1.18);
+        const bankErr = wrapAnglePi(targetBank - pose.z);
+        pose.z = wrapAnglePi(pose.z + clamp(bankErr * (1 - Math.exp(-5.5 * dt)), -rollRateCap * dt, rollRateCap * dt));
+      }
+    }
+
+    if (hasManualRoll && control > 0) {
+      const rStep = kbRoll * rollRateCap * 0.85 * dt + (intent?.flightRollDelta ?? 0) * control;
+      pose.z = wrapAnglePi(pose.z + rStep);
+      // Banking with A/D also carves a smooth turn on the ground or in the air!
+      if (this.hasLiftedOff) {
+        this.hullYaw = wrapAnglePi(this.hullYaw - Math.sin(pose.z) * (highAlpha ? 1.9 : 1.35) * dt);
+      } else {
+        this.hullYaw = wrapAnglePi(this.hullYaw + (intent?.steer ?? 0) * 1.4 * dt);
+      }
+    } else if (!this.hasLiftedOff) {
+      // Keep wings level while rolling on runway
+      pose.z *= Math.exp(-8 * dt);
+    }
+
+    // Pitch: mouse pitch target (`-flightAimPitch` because negative pose.x pitches nose UP in PlayCanvas)
+    // plus optional keyboard pitch deltas.
+    if (control > 0) {
+      if (Math.abs(kbPitch) > 0.05) {
+        pose.x = wrapAnglePi(pose.x + kbPitch * pitchRateCap * 0.75 * dt);
+      } else if (intent?.flightAimPitch !== undefined) {
+        const desiredPoseX = this.hasLiftedOff
+          ? wrapAnglePi(-intent.flightAimPitch)
+          : clamp(-intent.flightAimPitch, -0.32, 0.02); // on ground: can pull nose up for takeoff, never dig into dirt
+        const pErr = wrapAnglePi(desiredPoseX - pose.x);
+        const pResp = highAlpha ? 7.5 : 4.2;
+        pose.x = wrapAnglePi(pose.x + clamp(pErr * (1 - Math.exp(-pResp * dt)), -pitchRateCap * dt, pitchRateCap * dt));
+      } else if (Math.abs(intent?.flightPitchDelta ?? 0) > 0.0001) {
+        pose.x = wrapAnglePi(pose.x + (intent?.flightPitchDelta ?? 0) * control);
+      }
+    }
+
+    // 2. Aerodynamics + Twin F119 Thrust-Vectoring Propulsion
+    const sinH = Math.sin(this.hullYaw), cosH = Math.cos(this.hullYaw);
+    // Compute world-space nose forward vector from (hullYaw, pose.x, pose.z)
+    applyQuat(_tmpVecA.set(0, 0, 1), quatFromEuler(_tmpQuat, pose.x, pose.y, pose.z, 'YXZ'));
+    const noseX = _tmpVecA.x * cosH + _tmpVecA.z * sinH;
+    const noseY = _tmpVecA.y;
+    const noseZ = -_tmpVecA.x * sinH + _tmpVecA.z * cosH;
+
+    const airSpeed = v.length();
+    const maxJetSpd = this.stats.maxForwardSpeed * (this.isHuman ? 1 : 0.72);
+    const targetSpd = engineOut ? 12 : (this.hasLiftedOff ? 34 : 0) + this.flightThrottle * (maxJetSpd - (this.hasLiftedOff ? 34 : 0));
+
+    if (!this.hasLiftedOff) {
+      // Short-field runway acceleration + automatic smooth rotation liftoff once speed > 24 m/s
+      const thrustAccel = engineOut ? -8 : this.flightThrottle * 48 * mobility;
+      const fwdSpd = Math.max(0, v.x * sinH + v.z * cosH);
+      const nextFwd = Math.min(maxJetSpd, Math.max(0, fwdSpd + (thrustAccel - fwdSpd * 0.22) * dt));
+      if (nextFwd > 24 && (pose.x < -0.04 || this.flightThrottle > 0.55)) {
+        const climbPitch = Math.max(0.24, -pose.x);
+        v.set(sinH * nextFwd * Math.cos(climbPitch), nextFwd * Math.sin(climbPitch), cosH * nextFwd * Math.cos(climbPitch));
+      } else {
+        v.set(sinH * nextFwd, Math.max(0, v.y), cosH * nextFwd);
+      }
+    } else {
+      // Airborne fixed-wing thrust & AoA coupling
+      const speedAlongNose = v.x * noseX + v.y * noseY + v.z * noseZ;
+      const cosAoA = airSpeed > 2 ? clamp(speedAlongNose / airSpeed, -1, 1) : 1;
+      const sinAoASq = Math.max(0, 1 - cosAoA * cosAoA);
+
+      // High-alpha bleeds speed through induced drag while letting nose whip off velocity vector!
+      const aoaDrag = sinAoASq * (highAlpha ? 26 : 14);
+      const thrustAcc = engineOut ? -6 : (targetSpd - speedAlongNose) * (highAlpha ? 1.15 : 1.55);
+      v.x += noseX * (thrustAcc - aoaDrag * 0.35) * dt;
+      v.y += noseY * (thrustAcc - aoaDrag * 0.35) * dt;
+      v.z += noseZ * (thrustAcc - aoaDrag * 0.35) * dt;
+
+      // Aerodynamic velocity-to-nose alignment (tight in normal flight, loose in Shift high-alpha Cobra!)
+      const curSpd = Math.max(18, v.length() * (1 - aoaDrag * 0.012 * dt));
+      const alignRate = engineOut ? 0.5 : highAlpha ? 0.85 : 5.4;
+      const alignT = 1 - Math.exp(-alignRate * dt);
+      const desVx = noseX * curSpd;
+      const desVy = noseY * curSpd;
+      const desVz = noseZ * curSpd;
+      v.x += (desVx - v.x) * alignT;
+      v.y += (desVy - v.y) * alignT;
+      v.z += (desVz - v.z) * alignT;
+
+      // Mild gravity pull when slow or engine out (high speed wing lift compensates gravity cleanly)
+      const liftFrac = clamp((curSpd - 16) / 26, 0, 1);
+      v.y -= 9.81 * (engineOut ? 0.85 : 1 - liftFrac * 0.96) * dt;
+
+      // Clamp maximum airspeed
+      const finalSpd = v.length();
+      if (finalSpd > maxJetSpd * 1.1) v.mulScalar((maxJetSpd * 1.1) / finalSpd);
+
+      // Subtle wingtip condensation vapor during high-alpha / high-G maneuvers
+      if ((highAlpha || sinAoASq > 0.14) && onVapor) {
+        this.jetVaporAccum += dt;
+        if (this.jetVaporAccum >= 0.05) {
+          this.jetVaporAccum = 0;
+          const rx = -cosH, rz = sinH;
+          for (const side of [-1, 1]) {
+            _tmpVecB.set(p.x + rx * side * 3.7, p.y + 1.2, p.z + rz * side * 3.7);
+            onVapor(_tmpVecB, highAlpha ? 0.55 : 0.32);
+          }
+        }
+      }
+    }
+
+    // 3. Obstacle impact check (explodes on solid hit once airborne!)
+    const stepDist = v.length() * dt;
+    if (stepDist > 0.001) {
+      const center = _tmpVecA.copy(p);
+      center.y += 1.25;
+      const hit = world.raycastWorld(center, _tmpVecB.copy(v).normalize(), stepDist + 1.2);
+      if (hit?.hitKind === 'obstacle') {
+        const inward = v.dot(hit.normal);
+        if (this.hasLiftedOff && !hit.obstacle?.lightCover && -inward > 9.5) {
+          this._dkHitPoint.copy(hit.point);
+          onCrashExplosion?.(this._dkHitPoint);
+          this.killTank(true, 'OBSTACLE IMPACT');
+          return;
+        }
+        if (inward < 0) v.addScaled(hit.normal, -inward).mulScalar(0.75);
+      }
+    }
+
+    p.addScaled(v, dt);
+
+    // Soft-turn / map boundary clamp (keep jets inside playable airspace)
+    const limit = world.worldHalfSize - 10;
+    if (Math.abs(p.x) > limit) { p.x = Math.sign(p.x) * limit; v.x = -Math.sign(p.x) * Math.abs(v.x) * 0.5; }
+    if (Math.abs(p.z) > limit) { p.z = Math.sign(p.z) * limit; v.z = -Math.sign(p.z) * Math.abs(v.z) * 0.5; }
+    if (p.y > 420) { p.y = 420; v.y = Math.min(0, v.y); }
+
+    const nextWater = world.getWaterDepthAt?.(p.x, p.z) ?? 0;
+    const floor = world.getHeightAt(p.x, p.z) + nextWater;
+    if (p.y <= floor + 0.06) {
+      p.y = floor;
+      if (this.hasLiftedOff || nextWater > 0.25) {
+        this._dkHitPoint.set(p.x, p.y + 0.9, p.z);
+        onCrashExplosion?.(this._dkHitPoint);
+        this.killTank(true, nextWater > 0.25 ? 'CRASHED INTO WATER' : 'GROUND IMPACT');
+        return;
+      }
+      v.y = Math.max(0, v.y);
+    }
+
+    this.speed = v.length();
+    this.root.setLocalPosition(p);
+    setLocalEulerRad(this.root, 0, this.hullYaw, 0);
+    setLocalEulerRad(this.rig.hullTiltGroup, pose.x, pose.y, pose.z, 'YXZ');
+    this.rig.spinRotors?.(dt * (0.4 + this.flightThrottle * 0.9));
+    this.rig.articulate?.(engineOut ? 0 : this.flightThrottle);
   }
 
   private updateTurretAndGunAim(worldAimPoint: Vec3, dt: number): void {
@@ -2193,7 +2472,8 @@ export class Tank implements TankEntity {
     const wasAlive = rt.integrity > 0;
     // Fragile soft-skins: integrityScale divides incoming damage (identical
     // kill thresholds to scaling max integrity, but modules spawn 'ok').
-    const scale = this.layout.integrityScale ?? 1;
+    // Human players receive 2x effective health (half incoming module damage).
+    const scale = (this.layout.integrityScale ?? 1) * (this.isHuman ? 2 : 1);
     rt.integrity = Math.max(0, rt.integrity - dmg / scale);
     this.dbgDamageCalls++;
     const destroyedNow = wasAlive && rt.integrity <= 0;
@@ -2763,7 +3043,9 @@ export class Tank implements TankEntity {
     this.hullTilt.x = this.hullTilt.y = this.hullTilt.z = 0;
     this.rotorAngle = 0;
     this.flightThrottle = 0;
+    this.highAlphaActive = false;
     this.hasLiftedOff = false;
+    this.jetVaporAccum = 0;
     this.flaresLeft = this.stats.flareCapacity ?? 0;
     this.flareCooldown = 0;
     this.flareRechargeTimer = 0;

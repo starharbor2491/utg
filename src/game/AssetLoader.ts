@@ -18,6 +18,7 @@ import {
 import { MeshoptDecoder } from 'meshoptimizer';
 import { buildApacheRig } from './models/Apache';
 import { buildAntiAirRig } from './models/AntiAir';
+import { buildF22RaptorRig } from './models/F22Raptor';
 import { buildRocketLauncherRig } from './models/RocketLauncher';
 import { buildSupportVehicleRig } from './models/SupportVehicle';
 import { buildLittleBirdRig } from './models/LittleBird';
@@ -305,6 +306,7 @@ function buildVehicleRig(assets: LoadedGameAssets, vehicleClass: VehicleClass, t
   if (vehicleClass === 'rocket') return buildRocketLauncherRig(team);
   if (vehicleClass === 'support') return buildSupportVehicleRig(team);
   if (vehicleClass === 'aa') return buildAntiAirRig(team);
+  if (vehicleClass === 'f22') return buildF22RaptorRig(team);
   if (vehicleClass === 'littlebird') return buildLittleBirdRig(team, assets.models.littlebird);
   if (vehicleClass === 'apache') return buildApacheRig(team, assets.models.apache);
 

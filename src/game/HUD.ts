@@ -57,6 +57,7 @@ const BRIEFING_VEHICLES: readonly { id: VehicleClass; name: string; armament: st
   { id: 'aa', name: 'Anti-Air', armament: '4× SAMs and twin 35 mm airburst', note: 'Dedicated sky sweeper. Radar-guided SAMs and proximity-fuse 35 mm flak shred helicopters and drones.' },
   { id: 'littlebird', name: 'Little Bird', armament: '4× guided AGMs and twin minigun', note: 'Agile light attack scout. High-pen guided missiles and fast miniguns. Crashes explode on impact.' },
   { id: 'apache', name: 'Apache', armament: '16-missile volley and 30 mm Gatling', note: 'Heavy gunship with flares and devastating salvoes. Crashes explode on ground contact.' },
+  { id: 'f22', name: 'F-22 Raptor', armament: '6× AIM missiles and 20 mm Vulcan', note: '5th-gen stealth fighter. Hold W for throttle, steer with mouse or A/D, hold Shift for thrust-vectored High-Alpha maneuvers.' },
 ];
 
 const PROFILE: Record<VehicleClass, string> = {
@@ -69,12 +70,14 @@ const PROFILE: Record<VehicleClass, string> = {
   aa: 'M28 89V66l16-12h150l28 14v21h-22a14 14 0 1 0-28 0h-54a14 14 0 1 0-28 0h-8a14 14 0 1 0-28 0Z M76 54l10-20h62l12 20Z M92 34v-14h26v14M74 20h62 M136 42l76-18v5l-76 18 M122 36h40v14h-40Z M60 91a12 12 0 1 0 24 0 12 12 0 1 0-24 0 M96 91a12 12 0 1 0 24 0 12 12 0 1 0-24 0 M176 91a12 12 0 1 0 24 0 12 12 0 1 0-24 0',
   littlebird: 'M29 55 113 62Q130 43 163 43 195 43 209 63 222 84 194 88h-46l-25-14-94-12Z M28 60l-8-21h10l17 20 M146 46V32h25 M76 32h164 M178 47q20 8 24 22h-28Z M148 86l-7 17m46-17 8 17m-69 0h79l10-7 M137 72h80v8h-80Z',
   apache: 'M23 57 19 41l11 1 11 15 80 4 18-20 24 1 11 8h25l16 20 26 8-7 11h-79l-34-12-82-9Z M131 36v-8h28v8M61 35h166 M151 49l13 1 8 15h-28Z M177 55h18l13 15h-29Z M127 67h65v13h-65Z M139 82l-2 15m65-12 6 13m-21-8v4h46v5 M128 98a8 8 0 1 0 16 0 8 8 0 1 0-16 0 M201 99a8 8 0 1 0 16 0 8 8 0 1 0-16 0',
+  f22: 'M22 68 38 62 56 36h18l12 24h58q18-14 44-12l20 12 52 10-52 8H36l-14-5Z M148 56q14-8 34-6l12 10h-46Z M86 67l32 8h48l-16-8 M34 65h22v7H34Z M96 76v16m84-16v16 M92 94a5 5 0 1 0 10 0 5 5 0 1 0-10 0 M176 94a5 5 0 1 0 10 0 5 5 0 1 0-10 0',
 };
 
 const RADAR_CSS_SIZE = 196;
 type KeyRows = readonly (readonly [string, string])[];
 const DRIVE_KEYS: KeyRows = [['WASD', 'Drive'], ['Mouse', 'Aim']];
 const PILOT_KEYS: KeyRows = [['Shift / Ctrl', 'Raise / lower throttle'], ['W / S', 'Pitch nose down / up'], ['Mouse', 'Turn / pitch'], ['A / D', 'Bank'], ['R + mouse', 'Roll (hold R)']];
+const JET_KEYS: KeyRows = [['W / S', 'Raise / lower throttle'], ['Mouse', 'Steer / pitch'], ['A / D', 'Roll / turn'], ['↑ / ↓', 'Direct pitch'], ['Shift (hold)', 'High-Alpha maneuver']];
 const DRONE_KEYS: KeyRows = [['Mouse', 'Aim / steer'], ['W / S', 'Speed'], ['A / D', 'Turn']];
 const OPTIC = ['Right click', 'Optic'] as const;
 const FLARE_KEY = ['E', 'Deploy flares'] as const;
@@ -86,12 +89,13 @@ const CONTROL_GUIDES = {
   rocket: [...DRIVE_KEYS, ['Left click', 'Fire salvo'], ['1 / 2 / Q', 'Rocket type'], FLARE_KEY, OPTIC],
   carrier: [...DRIVE_KEYS, ['1 / 2', 'Gun drone / impact FPV'], ['Left click', 'Launch'], FLARE_KEY, OPTIC],
   air: [...PILOT_KEYS, ['1 / 2', 'Missiles / gun'], ['Left click', 'Fire selected'], ['Space', 'Fire gun'], FLARE_KEY, OPTIC],
+  jet: [...JET_KEYS, ['1 / 2', 'AIM missiles / Vulcan'], ['Left click', 'Fire selected'], ['Space', 'Fire 20 mm Vulcan'], FLARE_KEY, OPTIC],
   fpv: [...DRONE_KEYS, ['Contact', 'Detonate'], ['Right click', 'Abort']],
   gun: [...DRONE_KEYS, ['Click / Space', 'Fire gun'], ['Right click', 'Abort']],
 } satisfies Record<string, KeyRows>;
 type GuideKind = keyof typeof CONTROL_GUIDES;
 function vehicleGuide(cls: VehicleClass): GuideKind {
-  return TANK_STATS[cls].drive === 'air' ? 'air' : cls === 'support' ? 'carrier' :
+  return TANK_STATS[cls].airModel === 'jet' ? 'jet' : TANK_STATS[cls].drive === 'air' ? 'air' : cls === 'support' ? 'carrier' :
     cls === 'rocket' ? 'rocket' : cls === 'aa' || cls === 'humvee' ? 'dual' : cls === 'ifv' ? 'light' : 'tank';
 }
 function renderControls(el: HTMLDListElement, kind: GuideKind): void {
@@ -969,7 +973,9 @@ export class HUD {
       this.lastSpeedStr = speedStr;
       this.speedNumEl.textContent = speedStr;
     }
-    const speedUnit = t.altitudeM === undefined ? 'km/h' : `km/h / alt · ${Math.round(t.throttle * 100)}% throttle`;
+    const speedUnit = t.altitudeM === undefined
+      ? 'km/h'
+      : `km/h / alt · ${Math.round(t.throttle * 100)}% throttle${t.highAlphaActive ? ' · HIGH-α' : ''}`;
     if (speedUnit !== this.lastSpeedUnit) {
       this.lastSpeedUnit = speedUnit;
       const unit = this.speedNumEl.nextElementSibling;
@@ -2451,7 +2457,7 @@ export class HUD {
       loadout.textContent = `${spec.armament} / ${speed} km/h`;
       note.textContent = spec.note;
       note.hidden = !spec.note;
-      flightSteps.hidden = stats.drive !== 'air';
+      flightSteps.hidden = stats.drive !== 'air' || stats.airModel === 'jet';
       kbLabel.textContent = `${spec.name} controls`;
       renderControls(kbGrid, vehicleGuide(spec.id));
       outline.setAttribute('d', PROFILE[spec.id]);
@@ -2471,7 +2477,7 @@ export class HUD {
       name.textContent = spec.name;
       const specEl = document.createElement('span');
       specEl.className = 'fcs-vspec';
-      specEl.textContent = stats.drive === 'air' ? 'Air' : stats.drive === 'wheeled' ? 'Wheeled' : 'Tracked';
+      specEl.textContent = stats.airModel === 'jet' ? 'Jet' : stats.drive === 'air' ? 'Air' : stats.drive === 'wheeled' ? 'Wheeled' : 'Tracked';
       btn.append(name, specEl);
       btn.addEventListener('click', () => {
         classBtns.forEach((b) => {

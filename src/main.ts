@@ -142,6 +142,7 @@ function markerCodeForClass(cls: VehicleClass): string {
   if (cls === 'aa') return 'Anti-Air';
   if (cls === 'littlebird') return 'Little Bird';
   if (cls === 'apache') return 'Apache';
+  if (cls === 'f22') return 'F-22 Raptor';
   return 'MBT';
 }
 
@@ -691,13 +692,13 @@ async function bootstrap(): Promise<void> {
         }
         return;
       }
-      if (data[0] !== 0 || !numberPacket(data, 25) || !DUEL_CLASSES[data[1]]) return;
+      if (data[0] !== 0 || !numberPacket(data, 26) || !DUEL_CLASSES[data[1]]) return;
       remoteInput = data;
       remoteAt = performance.now();
       wirePitch += clamp(data[16], -3, 3); wireRoll += clamp(data[17], -3, 3);
       wireDx += clamp(data[19], -2000, 2000); wireDy += clamp(data[20], -2000, 2000);
       if (data[14] === 0 || data[14] === 1) wireSlot = data[14];
-      wireEdges |= (data[24] | 0) & 15;
+      wireEdges |= (data[24] | 0) & 31;
       wireShot ||= data[12] === 1;
       return;
     }
@@ -918,8 +919,8 @@ async function bootstrap(): Promise<void> {
       if (playerIntent?.deployFlare) pendingGuestFlare = true;
       if (playerIntent?.selfDestruct) pendingGuestSD = true;
       guestSendTimer -= dt;
-      const edgeBits = Number(dEdges.lmb) | (Number(dEdges.rmb) << 1) | (Number(pendingGuestFlare) << 2) | (Number(pendingGuestSD) << 3);
-      const urgent = edgeBits !== 0 || playerIntent?.selectShell === 0 || playerIntent?.selectShell === 1 || !!playerIntent?.fireCannon;
+      const edgeBits = Number(dEdges.lmb) | (Number(dEdges.rmb) << 1) | (Number(pendingGuestFlare) << 2) | (Number(pendingGuestSD) << 3) | (Number(!!playerIntent?.highAlpha) << 4);
+      const urgent = (edgeBits & 15) !== 0 || playerIntent?.selectShell === 0 || playerIntent?.selectShell === 1 || !!playerIntent?.fireCannon;
       if (urgent || guestSendTimer <= 0) {
         guestSendTimer = 1 / 30;
         const a = playerIntent?.aimPoint, o = playerIntent?.aimRayOrigin;
@@ -930,7 +931,7 @@ async function bootstrap(): Promise<void> {
           Number(!!playerIntent?.fireCannon), Number(!!playerIntent?.fireMG), playerIntent?.selectShell ?? -1,
           playerIntent?.flightYaw ?? 10, playerIntent?.flightPitchDelta ?? 0, playerIntent?.flightRollDelta ?? 0,
           playerIntent?.collectiveAdjust ?? 0, dmx.dx, dmx.dy, side, Number(droneInput.up) - Number(droneInput.down),
-          Number(droneInput.fire), edgeBits], edgeBits !== 0);
+          Number(droneInput.fire), edgeBits, playerIntent?.flightAimPitch ?? 10], (edgeBits & 15) !== 0);
         pendingGuestFlare = false;
         pendingGuestSD = false;
       }
@@ -955,6 +956,8 @@ async function bootstrap(): Promise<void> {
           aimPoint: remoteAim.set(latest[6], latest[7], latest[8]), aimRayOrigin: remoteOrigin.set(latest[9], latest[10], latest[11]),
           fireCannon: wireShot || latest[12] === 1, fireMG: latest[13] === 1, selectShell: wireSlot === 0 || wireSlot === 1 ? wireSlot : null,
           flightYaw: Math.abs(latest[15]) <= Math.PI ? latest[15] : undefined,
+          flightAimPitch: Math.abs(latest[25]) <= Math.PI ? latest[25] : undefined,
+          highAlpha: (latest[24] & 16) !== 0,
           flightPitchDelta: clamp(wirePitch, -3, 3), flightRollDelta: clamp(wireRoll, -3, 3),
           collectiveAdjust: clamp(latest[18], -1, 1),
           deployFlare: (wireEdges & 4) !== 0,
@@ -1264,6 +1267,7 @@ async function bootstrap(): Promise<void> {
       altitudeM: playerTank.stats.drive === 'air'
         ? Math.max(0, playerTank.position.y - world.getHeightAt(playerTank.position.x, playerTank.position.z))
         : undefined,
+      highAlphaActive: playerTank.highAlphaActive,
       gearLabel: 'F',
       throttle: playerTank.stats.drive === 'air' ? playerTank.flightThrottle : lastPlayerThrottle,
       hullYaw: playerTank.hullYaw,
@@ -2357,7 +2361,7 @@ async function bootstrap(): Promise<void> {
     },
     runThreeAudit: () => {
       const results: Record<string, AuditIssue[]> = {};
-      const testClasses: VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache'];
+      const testClasses: VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache', 'f22'];
       for (const cls of testClasses) {
         const tempTank = new Tank(`audit_${cls}`, 'blue', cls, assets, new Vec3(0, 0, 0), 0, false, 'Audit');
         results[cls] = auditThreeObject(tempTank.root, {
