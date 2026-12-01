@@ -17,6 +17,7 @@ import {
 } from 'playcanvas';
 import { MeshoptDecoder } from 'meshoptimizer';
 import { buildApacheRig } from './models/Apache';
+import { buildAntiAirRig } from './models/AntiAir';
 import { buildRocketLauncherRig } from './models/RocketLauncher';
 import { buildSupportVehicleRig } from './models/SupportVehicle';
 import { buildLittleBirdRig } from './models/LittleBird';
@@ -303,6 +304,7 @@ export function instantiateTankRig(assets: LoadedGameAssets, vehicleClass: Vehic
 function buildVehicleRig(assets: LoadedGameAssets, vehicleClass: VehicleClass, team: Team): InstantiatedTankRig {
   if (vehicleClass === 'rocket') return buildRocketLauncherRig(team);
   if (vehicleClass === 'support') return buildSupportVehicleRig(team);
+  if (vehicleClass === 'aa') return buildAntiAirRig(team);
   if (vehicleClass === 'littlebird') return buildLittleBirdRig(team, assets.models.littlebird);
   if (vehicleClass === 'apache') return buildApacheRig(team, assets.models.apache);
 
@@ -311,7 +313,8 @@ function buildVehicleRig(assets: LoadedGameAssets, vehicleClass: VehicleClass, t
   const wheels: WheelNodeBinding[] = [], steerNodes: Entity[] = [], rocketMeshes: Entity[] = [], hullMeshes: Entity[] = [];
   const isBlue = team === 'blue', isHeavy = vehicleClass === 'heavy';
   const measureWheelRadius = (node: Entity): number => {
-    const bounds = worldBounds(node), pivot = node.getPosition();
+    const bounds = worldBounds(node, undefined, true, true), pivot = node.getPosition();
+    if (!Number.isFinite(bounds.min.y) || !Number.isFinite(bounds.max.y)) return 0.35;
     return Math.max(0.2, bounds.max.y - pivot.y, pivot.y - bounds.min.y, bounds.max.z - pivot.z,
       pivot.z - bounds.min.z, bounds.max.x - pivot.x, pivot.x - bounds.min.x);
   };
@@ -320,7 +323,7 @@ function buildVehicleRig(assets: LoadedGameAssets, vehicleClass: VehicleClass, t
     const visualRoot = assets.models.ifv.clone();
     visualRoot.name = 'ifv_visual';
     cloneInstanceMaterials(visualRoot, hullMeshes, isBlue ? 'nato_ifv' : 'opfor_ifv');
-    const restBox = worldBounds(visualRoot, undefined, true);
+    const restBox = worldBounds(visualRoot, undefined, true, true);
     if (Number.isFinite(restBox.min.y)) visualRoot.setLocalPosition(0, -restBox.min.y, 0);
     hullTiltGroup.addChild(visualRoot);
     const turretPivot = findByName(visualRoot, 'turret')!;
@@ -330,8 +333,11 @@ function buildVehicleRig(assets: LoadedGameAssets, vehicleClass: VehicleClass, t
     const existing = [...gunPivot.children] as Entity[];
     gunPivot.addChild(gunRecoilGroup);
     for (const child of existing) gunRecoilGroup.addChild(child);
-    const gunBox = worldBounds(gunPivot).applyMatrix4(new Mat4().copy(gunPivot.getWorldTransform()).invert());
-    const muzzleZ = gunBox.max.z + 0.06, boreX = (gunBox.min.x + gunBox.max.x) * 0.5, boreY = (gunBox.min.y + gunBox.max.y) * 0.5;
+    const gunBox = worldBounds(gunPivot, undefined, true, true).applyMatrix4(new Mat4().copy(gunPivot.getWorldTransform()).invert());
+    const finiteGun = Number.isFinite(gunBox.min.x) && Number.isFinite(gunBox.max.z);
+    const muzzleZ = finiteGun ? gunBox.max.z + 0.06 : 2.35;
+    const boreX = finiteGun ? (gunBox.min.x + gunBox.max.x) * 0.5 : 0;
+    const boreY = finiteGun ? (gunBox.min.y + gunBox.max.y) * 0.5 : 0;
     const muzzleNode = group('muzzle_datum', gunRecoilGroup), coaxNode = group('coax_datum', gunRecoilGroup);
     muzzleNode.setLocalPosition(boreX, boreY, muzzleZ);
     coaxNode.setLocalPosition(boreX, boreY, muzzleZ);
@@ -361,7 +367,7 @@ function buildVehicleRig(assets: LoadedGameAssets, vehicleClass: VehicleClass, t
     gunPivot.setLocalPosition(0, 0.09, 0.03);
     const gunRecoilGroup = group('m2_recoil_group', gunPivot);
     const muzzleNode = group('muzzle_datum'), coaxNode = group('coax_datum');
-    buildM2HumveeGun(gunPivot, gunRecoilGroup, muzzleNode, coaxNode, hullMeshes, isBlue);
+    buildM2HumveeGun(gunPivot, gunRecoilGroup, muzzleNode, coaxNode, hullMeshes, rocketMeshes, isBlue);
     for (const [name, side] of [['wheel_FL', 'L'], ['wheel_FR', 'R'], ['wheel_RL', 'L'], ['wheel_RR', 'R']] as const) {
       const wheel = findByName(visualRoot, name);
       if (wheel) wheels.push({ node: wheel, side, radius: measureWheelRadius(wheel) });
@@ -454,6 +460,7 @@ function buildM2HumveeGun(
   muzzleNode: Entity,
   coaxNode: Entity,
   hullMeshes: Entity[],
+  rocketMeshes: Entity[],
   isBlue: boolean
 ): void {
   const steelMat = standard({ color: '#23271f', roughness: 0.42, metalness: 0.7, envIntensity: 1.1 });
@@ -509,7 +516,21 @@ function buildM2HumveeGun(
   part(gunPivot, box(0.085, 0.05, 0.02), sightGlassMat, 0, 0.17, 0.65);
   part(gunPivot, box(0.1, 0.065, 0.015), steelMat, 0, 0.17, 0.66);
   hullMeshes.push(cheekL, cheekR, shield, ammoCan);
-  muzzleNode.setLocalPosition(0, 0.05, 1.62);
+  // Side-mounted twin TOW-2 ATGM launcher pod for the Recon/Tank-Hunter Humvee
+  const towBracket = part(gunPivot, roundedBox(0.24, 0.08, 0.24, 2, 0.015), steelMat, 0.20, 0.08, 0.08, true);
+  const towBox = part(gunPivot, roundedBox(0.24, 0.34, 1.12, 2, 0.025), shieldMat, 0.36, 0.14, 0.22, true);
+  const towTubeGeo = cylinder(0.072, 0.072, 1.24, 12).rotateX(Math.PI / 2);
+  const towMissileGeo = cylinder(0.056, 0.056, 0.30, 10).rotateX(Math.PI / 2);
+  const towMat = standard({ color: isBlue ? '#4e738c' : '#a25c42', roughness: 0.45, metalness: 0.35 });
+  for (const ty of [0.06, 0.22]) {
+    part(gunPivot, towTubeGeo, steelMat, 0.36, ty, 0.22, true);
+    const round = group(`humvee_tow_${rocketMeshes.length}`, gunPivot);
+    round.setLocalPosition(0.36, ty, 0.72);
+    meshNode(towMissileGeo, towMat, round, { castShadows: false, receiveShadows: true });
+    rocketMeshes.push(round);
+  }
+  hullMeshes.push(towBracket, towBox);
+  muzzleNode.setLocalPosition(0.36, 0.14, 0.90);
   coaxNode.setLocalPosition(0, 0.05, 1.62);
   recoilGroup.addChild(muzzleNode);
   recoilGroup.addChild(coaxNode);

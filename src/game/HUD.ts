@@ -4,6 +4,7 @@ import { assetUrl } from './AssetLoader';
 import { playerDriveScale, TANK_STATS } from './Tank';
 import { validCode, type DuelLobbyView, type DuelStatus } from './Duel';
 import type {
+  GameModeSize,
   HUDTelemetry,
   MinimapObstacle,
   MinimapUnit,
@@ -14,6 +15,8 @@ import type {
 export interface HUDCallbacks {
   onEngageClick: () => void;
   onSelectVehicleClass?: (cls: VehicleClass) => void;
+  onSelectTeamSize?: (size: GameModeSize) => void;
+  onSelfDestruct?: () => void;
   onDuelRequest?: (host: boolean, code: string) => void;
   onDuelLeave?: () => void;
   onDuelReady?: () => void;
@@ -48,20 +51,22 @@ const BRIEFING_VEHICLES: readonly { id: VehicleClass; name: string; armament: st
   { id: 'normal', name: 'Main battle tank', armament: 'APFSDS and HE', note: 'A balanced tank with a fast turret and a coaxial machine gun.' },
   { id: 'heavy', name: 'Heavy tank', armament: 'APCBC and HE', note: 'Thick frontal armour and a heavy gun. Slower to turn and reposition.' },
   { id: 'ifv', name: 'IFV', armament: '30 mm autocannon', note: 'Fast on tracks. Switch between armour-piercing and explosive ammunition.' },
-  { id: 'humvee', name: 'Humvee', armament: 'M2 .50 cal', note: 'Quick on roads, lightly protected. Keep moving and avoid heavier guns.' },
+  { id: 'humvee', name: 'Humvee', armament: 'Twin TOW ATGMs and .50 cal', note: 'High-speed recon tank-hunter. Spots hostiles out to 380 m and ambushes armour with guided TOW missiles.' },
   { id: 'rocket', name: 'Rocket artillery', armament: 'Six-round rocket pod', note: 'Choose between guided and unguided rockets. Leave room to reload.' },
-  { id: 'support', name: 'Drone Carrier', armament: 'Gun drone and FPV', note: 'Launch one drone at a time. The gun drone can be shot down; the FPV detonates on impact.' },
-  { id: 'littlebird', name: 'Little Bird', armament: 'Guided missiles and machine gun', note: '' },
-  { id: 'apache', name: 'Apache', armament: '16-missile volley and heavy Gatling', note: '' },
+  { id: 'support', name: 'Drone Carrier', armament: '20 mm gun drone and tandem FPV', note: 'Fast 5 s launch cycle. Tougher gun drone with 20 mm autocannon and heavy anti-armour FPV warhead.' },
+  { id: 'aa', name: 'Anti-Air', armament: '4× SAMs and twin 35 mm airburst', note: 'Dedicated sky sweeper. Radar-guided SAMs and proximity-fuse 35 mm flak shred helicopters and drones.' },
+  { id: 'littlebird', name: 'Little Bird', armament: '4× guided AGMs and twin minigun', note: 'Agile light attack scout. High-pen guided missiles and fast miniguns. Crashes explode on impact.' },
+  { id: 'apache', name: 'Apache', armament: '16-missile volley and 30 mm Gatling', note: 'Heavy gunship with flares and devastating salvoes. Crashes explode on ground contact.' },
 ];
 
 const PROFILE: Record<VehicleClass, string> = {
   normal: 'M30 77 40 60H98L111 43h53l13 9 83 2v6l-83 1-10 13 16 9-16 21H48L30 91Z M48 87H165M57 96h98',
   heavy: 'M23 80 42 58h48l17-17h57l21 12h80v9h-80l-17 13 17 8-13 23H39L23 95Z M40 84h128M47 95h114',
   ifv: 'M31 76 42 50h65l8-16h31l10 9h64v5h-64l-9 10 27 18 1 17-13 10H44L31 93Z M43 83h122M50 95h108',
-  humvee: 'M30 78h15l21-15 18-20h55l17 23 29 7 10 13-3 11h-26a15 15 0 1 0-30 0H86a15 15 0 1 0-30 0H33Z M89 49h43l11 16H78Z M105 43V33h65 M59 97a12 12 0 1 0 24 0 12 12 0 1 0-24 0 M139 97a12 12 0 1 0 24 0 12 12 0 1 0-24 0',
+  humvee: 'M30 78h15l21-15 18-20h55l17 23 29 7 10 13-3 11h-26a15 15 0 1 0-30 0H86a15 15 0 1 0-30 0H33Z M89 49h43l11 16H78Z M105 43V33h65 M112 31h38v8h-38Z M59 97a12 12 0 1 0 24 0 12 12 0 1 0-24 0 M139 97a12 12 0 1 0 24 0 12 12 0 1 0-24 0',
   rocket: 'M23 91V64h126V44h31l14 15 20 9v23h-21a14 14 0 1 0-28 0h-48a14 14 0 1 0-28 0h-5a14 14 0 1 0-28 0Z M29 30l102-13 5 24L34 55Z M44 36l72-10 M154 49h23l12 14h-35Z M58 93a12 12 0 1 0 24 0 12 12 0 1 0-24 0 M91 93a12 12 0 1 0 24 0 12 12 0 1 0-24 0 M167 93a12 12 0 1 0 24 0 12 12 0 1 0-24 0',
   support: 'M32 87l-4-17 6-5h97l1-16 6-14h53l11 7 20 28-6 16h-10a14 14 0 0 0-28 0h-50a14 14 0 0 0-28 0h-9a14 14 0 0 0-28 0Z M137 55l5-14h19v17Z M166 41h23l16 20h-39Z M143 35q1-9 10-9t11 9 M36 68h90 M44 61h33m-24 0 2-5h10l3 5m23 1h21m-14 0 2-4h4l3 4 M65 89a12 12 0 1 0 24 0 12 12 0 1 0-24 0 M102 89a12 12 0 1 0 24 0 12 12 0 1 0-24 0 M180 89a12 12 0 1 0 24 0 12 12 0 1 0-24 0',
+  aa: 'M28 89V66l16-12h150l28 14v21h-22a14 14 0 1 0-28 0h-54a14 14 0 1 0-28 0h-8a14 14 0 1 0-28 0Z M76 54l10-20h62l12 20Z M92 34v-14h26v14M74 20h62 M136 42l76-18v5l-76 18 M122 36h40v14h-40Z M60 91a12 12 0 1 0 24 0 12 12 0 1 0-24 0 M96 91a12 12 0 1 0 24 0 12 12 0 1 0-24 0 M176 91a12 12 0 1 0 24 0 12 12 0 1 0-24 0',
   littlebird: 'M29 55 113 62Q130 43 163 43 195 43 209 63 222 84 194 88h-46l-25-14-94-12Z M28 60l-8-21h10l17 20 M146 46V32h25 M76 32h164 M178 47q20 8 24 22h-28Z M148 86l-7 17m46-17 8 17m-69 0h79l10-7 M137 72h80v8h-80Z',
   apache: 'M23 57 19 41l11 1 11 15 80 4 18-20 24 1 11 8h25l16 20 26 8-7 11h-79l-34-12-82-9Z M131 36v-8h28v8M61 35h166 M151 49l13 1 8 15h-28Z M177 55h18l13 15h-29Z M127 67h65v13h-65Z M139 82l-2 15m65-12 6 13m-21-8v4h46v5 M128 98a8 8 0 1 0 16 0 8 8 0 1 0-16 0 M201 99a8 8 0 1 0 16 0 8 8 0 1 0-16 0',
 };
@@ -72,23 +77,29 @@ const DRIVE_KEYS: KeyRows = [['WASD', 'Drive'], ['Mouse', 'Aim']];
 const PILOT_KEYS: KeyRows = [['Shift / Ctrl', 'Raise / lower throttle'], ['W / S', 'Pitch nose down / up'], ['Mouse', 'Turn / pitch'], ['A / D', 'Bank'], ['R + mouse', 'Roll (hold R)']];
 const DRONE_KEYS: KeyRows = [['Mouse', 'Aim / steer'], ['W / S', 'Speed'], ['A / D', 'Turn']];
 const OPTIC = ['Right click', 'Optic'] as const;
+const FLARE_KEY = ['E', 'Deploy flares'] as const;
+const SD_KEY = ['J (hold)', 'Self-destruct'] as const;
 const CONTROL_GUIDES = {
-  tank: [...DRIVE_KEYS, ['Left click', 'Main gun'], ['Space', 'Machine gun'], ['1 / 2 / Q', 'Ammo'], OPTIC],
-  light: [...DRIVE_KEYS, ['Click / Space', 'Fire gun'], ['1 / 2 / Q', 'Ammo belt'], OPTIC],
-  rocket: [...DRIVE_KEYS, ['Left click', 'Fire salvo'], ['1 / 2 / Q', 'Rocket type'], OPTIC],
-  carrier: [...DRIVE_KEYS, ['1 / 2', 'Gun drone / impact FPV'], ['Left click', 'Launch'], OPTIC],
-  air: [...PILOT_KEYS, ['1 / 2', 'Missiles / gun'], ['Left click', 'Fire selected'], ['Space', 'Fire gun'], OPTIC],
+  tank: [...DRIVE_KEYS, ['Left click', 'Main gun'], ['Space', 'Machine gun'], ['1 / 2 / Q', 'Ammo'], FLARE_KEY, OPTIC],
+  light: [...DRIVE_KEYS, ['Click / Space', 'Fire gun'], ['1 / 2 / Q', 'Ammo belt'], FLARE_KEY, OPTIC],
+  dual: [...DRIVE_KEYS, ['1 / 2', 'Missiles / gun'], ['Left click', 'Fire selected'], ['Space', 'Fire gun'], FLARE_KEY, OPTIC],
+  rocket: [...DRIVE_KEYS, ['Left click', 'Fire salvo'], ['1 / 2 / Q', 'Rocket type'], FLARE_KEY, OPTIC],
+  carrier: [...DRIVE_KEYS, ['1 / 2', 'Gun drone / impact FPV'], ['Left click', 'Launch'], FLARE_KEY, OPTIC],
+  air: [...PILOT_KEYS, ['1 / 2', 'Missiles / gun'], ['Left click', 'Fire selected'], ['Space', 'Fire gun'], FLARE_KEY, OPTIC],
   fpv: [...DRONE_KEYS, ['Contact', 'Detonate'], ['Right click', 'Abort']],
   gun: [...DRONE_KEYS, ['Click / Space', 'Fire gun'], ['Right click', 'Abort']],
 } satisfies Record<string, KeyRows>;
 type GuideKind = keyof typeof CONTROL_GUIDES;
 function vehicleGuide(cls: VehicleClass): GuideKind {
   return TANK_STATS[cls].drive === 'air' ? 'air' : cls === 'support' ? 'carrier' :
-    cls === 'rocket' ? 'rocket' : cls === 'ifv' || cls === 'humvee' ? 'light' : 'tank';
+    cls === 'rocket' ? 'rocket' : cls === 'aa' || cls === 'humvee' ? 'dual' : cls === 'ifv' ? 'light' : 'tank';
 }
 function renderControls(el: HTMLDListElement, kind: GuideKind): void {
   const rows = document.createDocumentFragment();
-  for (const [key, action] of [...CONTROL_GUIDES[kind], ['Alt', 'Free-look (hold)'], ['Esc / P', 'Menu']]) {
+  const extra: KeyRows = kind === 'fpv' || kind === 'gun'
+    ? [['Alt', 'Free-look (hold)'], ['Esc / P', 'Menu']]
+    : [SD_KEY, ['Alt', 'Free-look (hold)'], ['Esc / P', 'Menu']];
+  for (const [key, action] of [...CONTROL_GUIDES[kind], ...extra]) {
     const term = document.createElement('dt'), desc = document.createElement('dd');
     term.textContent = key; desc.textContent = action;
     rows.append(term, desc);
@@ -213,6 +224,13 @@ export class HUD {
   private readonly cannonBarFillEl: HTMLDivElement;
   private readonly mgStatusEl: HTMLSpanElement;
   private readonly mgBarFillEl: HTMLDivElement;
+  private readonly flareRowEl: HTMLDivElement;
+  private readonly flareValEl: HTMLSpanElement;
+  private lastFlareStr = '';
+  private readonly missileWarnEl: HTMLDivElement;
+  private readonly sdHoldEl: HTMLDivElement;
+  private readonly sdFillEl: HTMLDivElement;
+  private readonly selfDestructBtnEl: HTMLButtonElement;
   private readonly shellPillEls: HTMLSpanElement[];
   private readonly shellCodeEls: HTMLSpanElement[];
 
@@ -301,10 +319,23 @@ export class HUD {
     this.cannonBarFillEl = vehicle.cannonBarFill;
     this.mgStatusEl = vehicle.mgStatus;
     this.mgBarFillEl = vehicle.mgBarFill;
+    this.flareRowEl = vehicle.flareRow;
+    this.flareValEl = vehicle.flareVal;
     this.shellPillEls = vehicle.pillEls;
     this.shellCodeEls = vehicle.pillCodes;
     this.fpvEl = this.buildFpvOverlay();
     this.root.appendChild(this.fpvEl);
+
+    this.missileWarnEl = document.createElement('div');
+    this.missileWarnEl.className = 'fcs-missile-warn';
+    this.missileWarnEl.textContent = 'MISSILE INCOMING · [E] FLARES';
+    this.root.appendChild(this.missileWarnEl);
+
+    this.sdHoldEl = document.createElement('div');
+    this.sdHoldEl.className = 'fcs-sd-hold';
+    this.sdHoldEl.innerHTML = '<span>SELF-DESTRUCTING…</span><div class="fcs-sd-track"><div class="fcs-sd-fill"></div></div>';
+    this.sdFillEl = this.sdHoldEl.querySelector('.fcs-sd-fill') as HTMLDivElement;
+    this.root.appendChild(this.sdHoldEl);
 
     // 7. Bottom-Right 2D Cartographic Radar
     const radar = this.buildRadarPanel();
@@ -355,6 +386,7 @@ export class HUD {
     this.previewProfile = briefing.backdrop.querySelector('.fcs-profile')!;
     this.loaderFillEl = briefing.loaderFill;
     this.engageBtnEl = briefing.engageBtn;
+    this.selfDestructBtnEl = briefing.selfDestructBtn;
     this.engageMainTextEl = briefing.engageMainText;
     this.engageSubTextEl = briefing.engageSubText;
     this.root.appendChild(this.briefingBackdropEl);
@@ -469,6 +501,7 @@ export class HUD {
     if (visible && this.hasDeployed && !this.engageBtnEl.disabled && !this.briefingBackdropEl.contains(document.activeElement)) {
       this.engageBtnEl.focus({ preventScroll: true });
     }
+    this.selfDestructBtnEl.hidden = !this.hasDeployed || this.roomState === 'closed' || (this.mode === 'duel' && !this.duelBattle);
   }
 
   private radarAccum = 0;
@@ -521,6 +554,10 @@ export class HUD {
     this.updateRespawnBanner(telemetry);
     this.updateEventFeed(telemetry);
     this.updateScoreboard(telemetry);
+    this.missileWarnEl.classList.toggle('is-active', Boolean(telemetry.missileWarning && telemetry.alive && !this.briefingVisible));
+    const sdP = clamp01(telemetry.selfDestructProgress ?? 0);
+    this.sdHoldEl.classList.toggle('is-active', sdP > 0.01 && telemetry.alive && !this.briefingVisible);
+    if (sdP > 0.01) this.sdFillEl.style.width = `${(sdP * 100).toFixed(1)}%`;
   }
 
   private buildFpvOverlay(): HTMLDivElement {
@@ -947,13 +984,15 @@ export class HUD {
 
     const cannonTitleEl = this.cannonStatusEl.previousElementSibling as HTMLElement | null;
     const isAir = t.altitudeM !== undefined;
-    const airGunSelected = isAir && t.activeShellIndex === 1;
+    const dualWeapon = Boolean(t.hasMainCannon && t.salvoSize && t.hasCoaxMG);
+    const dualGunSelected = dualWeapon && t.activeShellIndex === 1;
     if (cannonTitleEl) {
       cannonTitleEl.textContent = t.vehicleClass === 'support' ? 'Launch deck' :
-        airGunSelected ? t.shell1Code : isAir ? 'Missile pod' : t.vehicleClass === 'rocket' ? 'Rocket pod' : 'Main gun';
+        dualGunSelected ? t.shell1Code : isAir ? 'Missile pod' : t.vehicleClass === 'aa' ? 'SAM pod' :
+          t.vehicleClass === 'humvee' ? 'TOW pod' : t.vehicleClass === 'rocket' ? 'Rocket pod' : 'Main gun';
     }
 
-    const cannonP = t.hasMainCannon && !airGunSelected ? clamp01(t.cannonReloadProgress) : 1;
+    const cannonP = t.hasMainCannon && !dualGunSelected ? clamp01(t.cannonReloadProgress) : 1;
     const cannonReady = cannonP >= 0.999;
     this.cannonBarFillEl.style.width = `${(cannonP * 100).toFixed(1)}%`;
 
@@ -969,11 +1008,11 @@ export class HUD {
     if (t.vehicleClass === 'support') {
       cannonStr = t.fpvSlotStatus ?? '';
       cannonBadge = 'neutral';
-    } else if (airGunSelected) {
-      cannonStr = t.mgOverheated ? 'Cooling' : 'Ready';
+    } else if (dualGunSelected) {
+      cannonStr = t.infiniteMG ? 'Infinite ammo' : t.mgOverheated ? 'Cooling' : 'Ready';
       cannonBadge = t.mgOverheated ? 'reload' : 'ready';
     } else if (t.salvoSize) {
-      const ordnance = isAir ? 'Missiles' : 'Rockets';
+      const ordnance = isAir ? 'Missiles' : t.vehicleClass === 'aa' ? 'SAMs' : t.vehicleClass === 'humvee' ? 'TOWs' : 'Rockets';
       const emptyLabel = 'Pod empty';
       if (t.rocketsLeft > 0) {
         cannonStr = `${ordnance} ${t.rocketsLeft} / ${t.salvoSize ?? 6}`;
@@ -1023,6 +1062,23 @@ export class HUD {
     if (mgStr !== this.lastMgStr) {
       this.lastMgStr = mgStr;
       this.mgStatusEl.textContent = mgStr;
+    }
+
+    // 6. Countermeasure Flares readout
+    const fMax = t.flaresMax ?? 0;
+    if (fMax > 0) {
+      this.flareRowEl.style.display = 'flex';
+      const fLeft = t.flaresLeft ?? 0;
+      const fCd = t.flareCooldownSec ?? 0;
+      const cooling = fCd > 0.05 || fLeft <= 0;
+      const fStr = fCd > 0.05 ? `${fLeft}/${fMax} · ${fCd.toFixed(1)} s` : `${fLeft}/${fMax} · Ready`;
+      if (fStr !== this.lastFlareStr) {
+        this.lastFlareStr = fStr;
+        this.flareValEl.textContent = fStr;
+        this.flareValEl.classList.toggle('is-cooling', cooling);
+      }
+    } else {
+      this.flareRowEl.style.display = 'none';
     }
   }
 
@@ -1906,6 +1962,8 @@ export class HUD {
     cannonBarFill: HTMLDivElement;
     mgStatus: HTMLSpanElement;
     mgBarFill: HTMLDivElement;
+    flareRow: HTMLDivElement;
+    flareVal: HTMLSpanElement;
     pillEls: HTMLSpanElement[];
     pillCodes: HTMLSpanElement[];
   } {
@@ -2088,7 +2146,16 @@ export class HUD {
     };
     shellPills.append(mkPill('1', 'APFSDS', true), mkPill('2', 'HE-FRAG', false));
 
-    ordGrid.append(shellPills, cannonBlock, mgBlock);
+    const flareRow = document.createElement('div');
+    flareRow.className = 'fcs-flare-row';
+    const flareTitle = document.createElement('span');
+    flareTitle.textContent = 'Flares [E]';
+    const flareVal = document.createElement('span');
+    flareVal.className = 'fcs-flare-val';
+    flareVal.textContent = 'Ready';
+    flareRow.append(flareTitle, flareVal);
+
+    ordGrid.append(shellPills, cannonBlock, mgBlock, flareRow);
     sysCol.append(hpBlock, driveRow, ordGrid);
     panel.append(pdCol, sysCol);
 
@@ -2102,6 +2169,8 @@ export class HUD {
       cannonBarFill,
       mgStatus,
       mgBarFill,
+      flareRow,
+      flareVal,
       pillEls,
       pillCodes,
     };
@@ -2215,6 +2284,7 @@ export class HUD {
     backdrop: HTMLDivElement;
     loaderFill: HTMLSpanElement;
     engageBtn: HTMLButtonElement;
+    selfDestructBtn: HTMLButtonElement;
     engageMainText: HTMLSpanElement;
     engageSubText: HTMLSpanElement;
   } {
@@ -2274,6 +2344,26 @@ export class HUD {
     modes.setAttribute('aria-label', 'Game mode');
     modes.innerHTML = '<button type="button" aria-pressed="true">Free Play</button><button type="button" aria-pressed="false">1v1</button>';
     const [freeBtn, duelBtn] = Array.from(modes.querySelectorAll('button'));
+
+    const teamPicker = document.createElement('div');
+    teamPicker.className = 'fcs-team-picker';
+    teamPicker.setAttribute('role', 'group');
+    teamPicker.setAttribute('aria-label', 'Match size');
+    teamPicker.innerHTML = '<span class="fcs-team-picker-label">Match size</span><button type="button" data-size="2v2" aria-pressed="false">2v2</button><button type="button" data-size="3v3" aria-pressed="false">3v3</button><button type="button" data-size="6v6" aria-pressed="true">6v6</button>';
+    const teamBtns = Array.from(teamPicker.querySelectorAll<HTMLButtonElement>('button'));
+    let activeTeamSize: GameModeSize = '6v6';
+    const teamSubText = (s: GameModeSize) => `${s.replace('v', ' vs ')} against AI. No internet required.`;
+    teamBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const size = btn.dataset.size as GameModeSize;
+        if (size === activeTeamSize) return;
+        activeTeamSize = size;
+        teamBtns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+        sub.textContent = teamSubText(size);
+        this.callbacks.onSelectTeamSize?.(size);
+      });
+    });
+
     const room = document.createElement('div');
     room.className = 'fcs-room';
     room.hidden = true;
@@ -2306,7 +2396,8 @@ export class HUD {
       freeBtn.setAttribute('aria-pressed', 'true');
       duelBtn.setAttribute('aria-pressed', 'false');
       room.hidden = true;
-      sub.textContent = '6 vs 6 against AI. No internet required.';
+      teamPicker.hidden = false;
+      sub.textContent = teamSubText(activeTeamSize);
       this.syncEngageButton();
     });
     duelBtn.addEventListener('click', () => {
@@ -2315,6 +2406,7 @@ export class HUD {
       freeBtn.setAttribute('aria-pressed', 'false');
       duelBtn.setAttribute('aria-pressed', 'true');
       room.hidden = false;
+      teamPicker.hidden = true;
       sub.textContent = 'Two players online. Share a room code with a friend.';
       this.setRoomStatus('idle');
     });
@@ -2452,18 +2544,27 @@ export class HUD {
     this.readyStatus.className = 'fcs-readiness';
     this.readyStatus.hidden = true;
     this.readyStatus.setAttribute('role', 'status');
-    footer.append(changeNote, touchReminder, this.readyStatus, engageBtn);
+    const selfDestructBtn = document.createElement('button');
+    selfDestructBtn.type = 'button';
+    selfDestructBtn.className = 'fcs-self-destruct-btn';
+    selfDestructBtn.textContent = 'Self-destruct';
+    selfDestructBtn.hidden = true;
+    selfDestructBtn.addEventListener('click', () => {
+      this.callbacks.onSelfDestruct?.();
+    });
+    footer.append(changeNote, touchReminder, this.readyStatus, selfDestructBtn, engageBtn);
     const controls = document.createElement('details');
     controls.className = 'fcs-controls-drawer';
     controls.innerHTML = '<summary>Controls & credits</summary>';
     controls.append(kbSection, modelCredit);
-    modal.append(head, modes, sub, touchNotice, room, board, footer, hudSize, controls);
+    modal.append(head, modes, teamPicker, sub, touchNotice, room, board, footer, hudSize, controls);
     backdrop.append(modal, preview);
 
     return {
       backdrop,
       loaderFill,
       engageBtn,
+      selfDestructBtn,
       engageMainText,
       engageSubText,
     };

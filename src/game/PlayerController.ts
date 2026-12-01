@@ -63,6 +63,9 @@ export class PlayerController {
   private _pointerLockBlocked = false;
   private _engaged = false;
   private pendingShellSlot: 0 | 1 | 'toggle' | null = null;
+  private pendingFlare = false;
+  private selfDestructHold = 0;
+  public selfDestructProgress = 0;
   private lastDragX: number | null = null;
   private lastDragY: number | null = null;
   private initialized = false;
@@ -167,6 +170,8 @@ export class PlayerController {
         } else if (e.code === 'KeyQ') {
           const slot = this.pendingShellSlot;
           this.pendingShellSlot = slot === null ? 'toggle' : slot === 'toggle' ? null : slot === 0 ? 1 : 0;
+        } else if (e.code === 'KeyE') {
+          if (this.pointerLocked && !this.freeLooking) this.pendingFlare = true;
         } else if (e.code === 'Escape' || e.code === 'KeyP') {
           if (this._pointerLocked) {
             document.exitPointerLock?.();
@@ -385,6 +390,9 @@ export class PlayerController {
     this._edgeLmb = this._edgeRmb = false;
     this._droneDX = this._droneDY = 0;
     this.pendingShellSlot = null;
+    this.pendingFlare = false;
+    this.selfDestructHold = 0;
+    this.selfDestructProgress = 0;
     this.lastDragX = this.lastDragY = null;
   }
 
@@ -601,6 +609,11 @@ export class PlayerController {
       this.intent.fireCannon = false;
       this.intent.fireMG = false;
       this.intent.selectShell = null;
+      this.intent.deployFlare = false;
+      this.intent.selfDestruct = false;
+      this.pendingFlare = false;
+      this.selfDestructHold = 0;
+      this.selfDestructProgress = 0;
       return this.intent;
     }
 
@@ -612,6 +625,11 @@ export class PlayerController {
       this.intent.fireCannon = false;
       this.intent.fireMG = false;
       this.intent.selectShell = null;
+      this.intent.deployFlare = this.pendingFlare;
+      this.pendingFlare = false;
+      this.intent.selfDestruct = false;
+      this.selfDestructHold = 0;
+      this.selfDestructProgress = 0;
       // hold turret: aim at a point along the current muzzle line
       playerTank.getMuzzleWorld(this._holdPos, this._holdDir);
       this.intent.aimPoint.copy(this._holdPos).addScaled(this._holdDir, 80);
@@ -653,6 +671,24 @@ export class PlayerController {
       activeControl && (this.mouseLeftDown || this.frameLmb || this.keysDown.has('KeyF'));
     this.intent.fireMG =
       activeControl && (this.keysDown.has('Space') || this.keysDown.has('KeyC'));
+    this.intent.deployFlare = activeControl && this.pendingFlare;
+    this.pendingFlare = false;
+
+    if (activeControl && this.keysDown.has('KeyJ')) {
+      this.selfDestructHold += safeDt;
+      this.selfDestructProgress = clamp(this.selfDestructHold / 1.2, 0, 1);
+      if (this.selfDestructHold >= 1.2) {
+        this.intent.selfDestruct = true;
+        this.selfDestructHold = 0;
+        this.selfDestructProgress = 0;
+      } else {
+        this.intent.selfDestruct = false;
+      }
+    } else {
+      this.selfDestructHold = 0;
+      this.selfDestructProgress = 0;
+      this.intent.selfDestruct = false;
+    }
 
     return this.intent;
   }

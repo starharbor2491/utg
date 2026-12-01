@@ -11,7 +11,7 @@
  * - Armour is in mm per face: front / side / rear / top / bottom.
  */
 
-export type DamageClass = 'normal' | 'heavy' | 'ifv' | 'humvee' | 'rocket' | 'support' | 'littlebird' | 'apache';
+export type DamageClass = 'normal' | 'heavy' | 'ifv' | 'humvee' | 'rocket' | 'support' | 'aa' | 'littlebird' | 'apache';
 
 export type ModuleId =
   | 'engine'
@@ -118,11 +118,41 @@ const ROCKET_LAYOUT: ClassDamageLayout = {
 /** Both launch bays and their storage are fixed to the carrier, not the small roof dome. */
 const SUPPORT_LAYOUT: ClassDamageLayout = {
   ...ROCKET_LAYOUT,
+  softSkin: false,
+  integrityScale: 1.05,
+  hullArmor: { front: 28, side: 18, rear: 14, top: 14, bottom: 12 },
+  turretArmor: { front: 18, side: 14, rear: 12, top: 12, bottom: 10 },
   modules: ROCKET_LAYOUT.modules.map((m) => {
     if (m.id === 'launcher') return { ...m, boxes: [nx(0.09, 0.48, 0.03, 0.91, 0.77, 0.43, HULL, EXT)] };
     if (m.id === 'ammo') return { ...m, boxes: [nx(0.19, 0.32, 0.08, 0.81, 0.50, 0.43, HULL)] };
     return m;
   }),
+};
+
+const AA_LAYOUT: ClassDamageLayout = {
+  softSkin: false,
+  integrityScale: 0.92,
+  hullArmor: { front: 50, side: 25, rear: 18, top: 14, bottom: 10 },
+  turretArmor: { front: 45, side: 25, rear: 18, top: 14, bottom: 10 },
+  modules: [
+    { id: 'engine', boxes: [nx(0.28, 0.14, 0.68, 0.72, 0.62, 0.96)] },
+    { id: 'fuel', boxes: [nx(0.06, 0.28, 0.24, 0.24, 0.72, 0.64), nx(0.76, 0.28, 0.24, 0.94, 0.72, 0.64)] },
+    { id: 'ammo', boxes: [nx(0.22, 0.14, 0.18, 0.78, 0.62, 0.58, TURRET)] },
+    {
+      id: 'wheels_left',
+      boxes: [nx(0.0, 0.0, 0.08, 0.18, 0.46, 0.44, HULL, EXT), nx(0.0, 0.0, 0.56, 0.18, 0.46, 0.92, HULL, EXT)],
+    },
+    {
+      id: 'wheels_right',
+      boxes: [nx(0.82, 0.0, 0.08, 1.0, 0.46, 0.44, HULL, EXT), nx(0.82, 0.0, 0.56, 1.0, 0.46, 0.92, HULL, EXT)],
+    },
+    { id: 'driver', crew: 'driver', boxes: [nx(0.18, 0.44, 0.64, 0.48, 0.90, 0.88)] },
+    { id: 'turret_ring', boxes: [nx(0.18, 0.0, 0.18, 0.82, 0.22, 0.82, TURRET)] },
+    { id: 'gun', boxes: [nx(0.06, 0.25, 0.42, 0.94, 0.72, 1.35, TURRET, EXT)] },
+    { id: 'launcher', boxes: [nx(0.0, 0.22, 0.12, 0.24, 0.72, 0.68, TURRET, EXT), nx(0.76, 0.22, 0.12, 1.0, 0.72, 0.68, TURRET, EXT)] },
+    { id: 'gunner', crew: 'gunner', boxes: [nx(0.52, 0.25, 0.35, 0.82, 0.82, 0.78, TURRET)] },
+    { id: 'commander', crew: 'commander', boxes: [nx(0.18, 0.25, 0.25, 0.48, 0.85, 0.70, TURRET)] },
+  ],
 };
 
 export const DAMAGE_LAYOUTS: Record<DamageClass, ClassDamageLayout> = {
@@ -224,9 +254,9 @@ export const DAMAGE_LAYOUTS: Record<DamageClass, ClassDamageLayout> = {
   },
   humvee: {
     softSkin: true,
-    integrityScale: 0.38,
-    hullArmor: { front: 8, side: 8, rear: 8, top: 8, bottom: 8 },
-    turretArmor: { front: 10, side: 8, rear: 8, top: 8, bottom: 8 },
+    integrityScale: 0.65,
+    hullArmor: { front: 18, side: 14, rear: 12, top: 10, bottom: 10 },
+    turretArmor: { front: 16, side: 12, rear: 10, top: 10, bottom: 10 },
     modules: [
       { id: 'engine', boxes: [nx(0.3, 0.15, 0.75, 0.7, 0.75, 1.0)] },
       { id: 'fuel', boxes: [nx(0.25, 0.4, 0.0, 0.75, 0.85, 0.28), nx(0.0, 0.4, 0.3, 0.18, 0.8, 0.7), nx(0.82, 0.4, 0.3, 1.0, 0.8, 0.7)] },
@@ -243,15 +273,18 @@ export const DAMAGE_LAYOUTS: Record<DamageClass, ClassDamageLayout> = {
       { id: 'commander', crew: 'commander', boxes: [nx(0.5, 0.35, -0.15, 1.0, 0.9, 0.45)] },
       { id: 'turret_ring', boxes: [nx(0.15, 0.0, 0.1, 0.85, 0.25, 0.9, TURRET)] },
       { id: 'gun', boxes: [nx(0.4, 0.2, 0.35, 0.6, 0.7, 0.65, TURRET), nx(0.45, 0.35, 0.55, 0.55, 0.55, 1.4, TURRET, EXT)] },
+      { id: 'launcher', boxes: [nx(0.65, 0.28, 0.18, 0.98, 0.78, 0.95, TURRET, EXT)] },
       { id: 'gunner', crew: 'gunner', boxes: [nx(0.4, 0.1, 0.35, 0.6, 1.3, 0.65, TURRET, EXT)] },
     ],
   },
   rocket: ROCKET_LAYOUT,
   support: SUPPORT_LAYOUT,
+  aa: AA_LAYOUT,
   littlebird: {
     softSkin: true,
-    hullArmor: { front: 10, side: 8, rear: 8, top: 6, bottom: 7 },
-    turretArmor: { front: 5, side: 5, rear: 5, top: 5, bottom: 5 },
+    integrityScale: 1.15,
+    hullArmor: { front: 14, side: 12, rear: 10, top: 10, bottom: 10 },
+    turretArmor: { front: 8, side: 8, rear: 8, top: 8, bottom: 8 },
     modules: [
       { id: 'engine', boxes: [nx(0.27, 0.69, 0.46, 0.73, 1, 0.78)] },
       { id: 'fuel', boxes: [nx(0.22, 0.24, 0.52, 0.78, 0.49, 0.75)] },
@@ -263,8 +296,8 @@ export const DAMAGE_LAYOUTS: Record<DamageClass, ClassDamageLayout> = {
   },
   apache: {
     softSkin: true,
-    hullArmor: { front: 30, side: 22, rear: 14, top: 16, bottom: 18 },
-    turretArmor: { front: 20, side: 16, rear: 12, top: 15, bottom: 12 },
+    hullArmor: { front: 26, side: 18, rear: 12, top: 14, bottom: 15 },
+    turretArmor: { front: 18, side: 14, rear: 10, top: 13, bottom: 10 },
     modules: [
       { id: 'engine', boxes: [nx(0.14, 0.58, 0.48, 0.86, 0.89, 0.70)] },
       { id: 'fuel', boxes: [nx(0.32, 0.23, 0.49, 0.68, 0.51, 0.69)] },

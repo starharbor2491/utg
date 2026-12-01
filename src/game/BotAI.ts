@@ -44,14 +44,17 @@ function idealOrbitDistForClass(cls: VehicleClass): number {
   if (cls === 'ifv') return 78;
   if (cls === 'rocket') return 420;
   if (cls === 'support') return 280;
-  if (cls === 'humvee') return 92;
+  if (cls === 'aa') return 195;
+  if (cls === 'humvee') return 125;
+  if (cls === 'littlebird') return 145;
+  if (cls === 'apache') return 185;
   return 96;
 }
 
 const ADVANCE_LANES = [-220, -80, 80, 220];
 const MAX_ACQUIRE_RANGE = 460;
-const MAX_ACQUIRE_RANGE_SQ = MAX_ACQUIRE_RANGE * MAX_ACQUIRE_RANGE;
-const TARGET_DROP_RANGE = 480;
+const AIR_AA_ACQUIRE_RANGE = 660;
+const TARGET_DROP_RANGE = 680;
 
 interface BotBrain {
   id: string;
@@ -87,6 +90,7 @@ interface BotBrain {
 
   lastHits: number;
   wasAlive: boolean;
+  flareReactTimer: number;
 }
 
 export class BotAIManager {
@@ -183,6 +187,7 @@ export class BotAIManager {
         unstuckSteer: seed >= 0.5 ? 1 : -1,
         lastHits: bot.hitCounter,
         wasAlive: bot.alive,
+        flareReactTimer: 0,
       };
       this.brains.set(bot.id, brain);
     }
@@ -282,13 +287,17 @@ export class BotAIManager {
       pool[i].d = Infinity;
     }
     let count = 0;
+    const isAA = bot.stats.vehicleClass === 'aa';
+    const isAir = bot.stats.drive === 'air';
+    const maxRange = isAA || isAir ? AIR_AA_ACQUIRE_RANGE : MAX_ACQUIRE_RANGE;
+    const maxRangeSq = maxRange * maxRange;
     for (let i = 0; i < allTanks.length; i++) {
       const t = allTanks[i];
       if (!t.alive || t === bot || t.team === bot.team) continue;
       const dx = t.position.x - bot.position.x;
       const dz = t.position.z - bot.position.z;
       const dSq = dx * dx + dz * dz;
-      if (dSq > MAX_ACQUIRE_RANGE_SQ || count >= pool.length) continue;
+      if (dSq > maxRangeSq || count >= pool.length) continue;
       const slot = pool[count++];
       slot.t = t;
       slot.d = Math.sqrt(dSq);
@@ -310,7 +319,7 @@ export class BotAIManager {
       pool[j + 1] = s;
     }
 
-    const checkN = Math.min(3, count);
+    const checkN = Math.min(isAA ? 6 : 3, count);
     let best: TankEntity | null = null;
     let bestScore = Infinity;
     let curScore = Infinity;
@@ -321,6 +330,7 @@ export class BotAIManager {
       const dist = pool[i].d;
       let score = dist;
       if (this._losClearTo(bot, cand, world)) score -= 60;
+      if (isAA && cand.stats.drive === 'air') score -= 180;
       if (cand.id === brain.lastAttackerId && this.clock - brain.lastAttackedAt < 8) {
         score -= 80;
       }
@@ -543,7 +553,8 @@ export class BotAIManager {
     dt: number,
     bots: readonly TankEntity[],
     allTanks: readonly TankEntity[],
-    world: TerrainQuery
+    world: TerrainQuery,
+    hasIncomingMissile?: (tank: TankEntity) => boolean
   ): Map<string, TankIntent> {
     const safeDt = Math.min(Math.max(dt, 0.0001), 0.08);
     this.clock += safeDt;
@@ -572,12 +583,30 @@ export class BotAIManager {
         brain.state = 'advance';
         brain.target = null;
         brain.targetId = null;
+        brain.flareReactTimer = 0;
         intent.throttle = 0;
         intent.steer = 0;
         intent.brake = true;
         intent.fireCannon = false;
         intent.fireMG = false;
+        intent.deployFlare = false;
+        intent.flightYaw = undefined;
+        intent.flightPitchDelta = undefined;
+        intent.flightRollDelta = undefined;
+        intent.collectiveAdjust = undefined;
         continue;
+      }
+
+      // Auto-flare countermeasure reaction when a guided missile is homing on this bot
+      intent.deployFlare = false;
+      if (bot.flaresLeft > 0 && bot.flareCooldown <= 0 && hasIncomingMissile?.(bot)) {
+        brain.flareReactTimer += safeDt;
+        if (brain.flareReactTimer >= 0.35 + brain.seed * 0.25) {
+          intent.deployFlare = true;
+          brain.flareReactTimer = 0;
+        }
+      } else {
+        brain.flareReactTimer = 0;
       }
 
       // Detect incoming fire via damage events
@@ -707,14 +736,91 @@ export class BotAIManager {
       }
 
       // ---------------------------------------------------------------------
-      // Context-Steering Obstacle / Tank / Border Avoidance + Anti-Stuck
+      // Aircraft Bot Flight Autopilot (Little Bird & Apache)
       // ---------------------------------------------------------------------
-      if (brain.unstuckTimer > 0) {
+      if (bot.stats.drive === 'air') {
+        const airState = bot as unknown as { hullTilt?: { x: number; z: number }; flightThrottle?: number };
+        const curPitch = airState.hullTilt?.x ?? 0;
+        const curRoll = airState.hullTilt?.z ?? 0;
+        const curCol = airState.flightThrottle ?? 0;
+
+        // Pick flight destination: orbit target at standoff range or patrol enemy half
+        let goalX = brain.advanceX;
+        let goalZ = brain.advanceZ;
+        if (target) {
+          const ideal = idealOrbitDistForClass(bot.stats.vehicleClass);
+          const orbitAng = wrapAnglePi(Math.atan2(bot.position.x - target.position.x, bot.position.z - target.position.z) + brain.orbitSign * 0.52);
+          goalX = target.position.x + Math.sin(orbitAng) * ideal;
+          goalZ = target.position.z + Math.cos(orbitAng) * ideal;
+        } else {
+          const adx = brain.advanceX - bot.position.x;
+          const adz = brain.advanceZ - bot.position.z;
+          if (adx * adx + adz * adz < 65 * 65) {
+            this._pickAdvanceWaypoint(brain, bot, world);
+            goalX = brain.advanceX;
+            goalZ = brain.advanceZ;
+          }
+        }
+        const airLim = world.worldHalfSize - 55;
+        goalX = clamp(goalX, -airLim, airLim);
+        goalZ = clamp(goalZ, -airLim, airLim);
+
+        const gdx = goalX - bot.position.x;
+        const gdz = goalZ - bot.position.z;
+        const gDist = Math.hypot(gdx, gdz);
+        const cruiseSpd = bot.stats.vehicleClass === 'littlebird' ? 26 : 21;
+        const desSpd = Math.min(cruiseSpd, Math.max(8, gDist * 0.32));
+        const desVx = gDist > 1 ? (gdx / gDist) * desSpd : 0;
+        const desVz = gDist > 1 ? (gdz / gDist) * desSpd : 0;
+
+        // Keep safe altitude above terrain & ahead ridges/buildings
+        const hNow = world.getHeightAt(bot.position.x, bot.position.z) + (world.getWaterDepthAt?.(bot.position.x, bot.position.z) ?? 0);
+        const hAhead = world.getHeightAt(
+          clamp(bot.position.x + bot.velocity.x * 1.4, -airLim, airLim),
+          clamp(bot.position.z + bot.velocity.z * 1.4, -airLim, airLim)
+        );
+        const cruiseAgl = (bot.stats.vehicleClass === 'apache' ? 46 : 36) + brain.seed * 12;
+        const targetAlt = Math.max(hNow, hAhead) + cruiseAgl;
+        const agl = bot.position.y - hNow;
+
+        // Climb cleanly before pitching aggressively forward on takeoff
+        const takeoffGain = clamp((agl - 6) / 14, 0, 1);
+        const sinH = Math.sin(bot.hullYaw), cosH = Math.cos(bot.hullYaw);
+        const errVx = desVx - bot.velocity.x;
+        const errVz = desVz - bot.velocity.z;
+        const errFwd = errVx * sinH + errVz * cosH;
+        const errSide = errVx * cosH - errVz * sinH;
+
+        const maxTilt = 0.34 * takeoffGain;
+        const desPitch = clamp(errFwd * 0.022, -maxTilt, maxTilt);
+        const desRoll = clamp(-errSide * 0.022, -maxTilt, maxTilt);
+
+        const maxCyclicStep = 1.6 * safeDt;
+        intent.flightPitchDelta = clamp(wrapAnglePi(desPitch - curPitch) * Math.min(1, 5.5 * safeDt), -maxCyclicStep, maxCyclicStep);
+        intent.flightRollDelta = clamp(wrapAnglePi(desRoll - curRoll) * Math.min(1, 5.5 * safeDt), -maxCyclicStep, maxCyclicStep);
+        intent.flightYaw = target ? yawToTarget : Math.atan2(gdx, gdz);
+        intent.throttle = 0;
+        intent.steer = 0;
+        intent.brake = false;
+
+        const desVy = clamp((targetAlt - bot.position.y) * 0.85, -7, 13);
+        const cosTilt = Math.max(0.6, Math.cos(curPitch) * Math.cos(curRoll));
+        const desThrottle = clamp((9.81 + (desVy - bot.velocity.y) * 1.6) / (23 * cosTilt), 0.2, 1.0);
+        intent.collectiveAdjust = clamp((desThrottle - curCol) / Math.max(0.04, safeDt * 0.9), -1, 1);
+      } else if (brain.unstuckTimer > 0) {
+        intent.flightYaw = undefined;
+        intent.flightPitchDelta = undefined;
+        intent.flightRollDelta = undefined;
+        intent.collectiveAdjust = undefined;
         brain.unstuckTimer -= safeDt;
         intent.throttle = -0.88;
         intent.steer = brain.unstuckSteer;
         intent.brake = false;
       } else {
+        intent.flightYaw = undefined;
+        intent.flightPitchDelta = undefined;
+        intent.flightRollDelta = undefined;
+        intent.collectiveAdjust = undefined;
         const probeYaw = wantsReverseMove ? wrapAnglePi(rawDesiredYaw + Math.PI) : rawDesiredYaw;
         const { yaw: safeMoveYaw, blockedScore } = this._computeContextSteeredYaw(
           brain,
@@ -788,7 +894,9 @@ export class BotAIManager {
       // the elevated ballistic solution, which sits outside the 6° cone)
       if (intent.seekerAimPoint) intent.seekerAimPoint.copy(this._targetCenter);
 
-      if (bot.stats.salvoSize) {
+      const cls = bot.stats.vehicleClass;
+      const dualWeapon = Boolean(bot.stats.hasMainCannon && bot.stats.salvoSize && bot.stats.hasCoaxMG);
+      if (bot.stats.salvoSize && !dualWeapon) {
         // Rocket artillery: re-solve launch pitch (bisection on the shared
         // projectile sim) at most every 0.5s, then aim along that solution.
         brain.rocketSolveTimer -= safeDt;
@@ -809,12 +917,13 @@ export class BotAIManager {
           this._aimPoint.copy(this._muzzlePos).addScaled(this._muzzleDir, 160);
         }
       } else {
-        // Iterative lead + gravity drop solver
+        // Iterative lead + gravity drop solver (dual-weapon classes lead with their rapid gun)
+        const leadSpeed = dualWeapon ? bot.stats.shells[1].muzzleSpeed : bot.stats.shellMuzzleSpeed;
         solveBallisticAim(
           this._muzzlePos,
           this._targetCenter,
           brain.smoothedTargetVel,
-          bot.stats.shellMuzzleSpeed,
+          leadSpeed,
           GRAVITY,
           this._aimPoint
         );
@@ -882,20 +991,26 @@ export class BotAIManager {
       const boreDot = clamp(this._muzzleDir.dot(this._desiredBore), -1, 1);
       const boreAngle = Math.acos(boreDot);
 
-      // Periodic AI shell type variation (switches between AP & HE occasionally)
-      intent.selectShell = bot.stats.vehicleClass !== 'support' && Math.sin(this.clock * 0.08 + brain.seed * 10) > 0.45 ? 1 : 0;
+      // Periodic AI shell type variation (dual-weapon classes keep slot 0 ready for guided missiles
+      // while firing their autocannon/MG directly via intent.fireMG)
+      intent.selectShell =
+        cls === 'support' || dualWeapon
+          ? 0
+          : Math.sin(this.clock * 0.08 + brain.seed * 10) > 0.45
+            ? 1
+            : 0;
 
       if (bot.stats.salvoSize) {
-        // Rocket launcher: tight bore alignment (0.05 rad). Locked salvos may
-        // fire across the seeker envelope (60–420 m); closer than 120 m
-        // unguided ballistic fire is allowed (point-blank window).
         const seekerLocked = Boolean(bot.seekerLock?.locked);
-        const guidedBand = distToTarget > 60 && distToTarget < 420;
-        const pointBlank = distToTarget >= 40 && distToTarget < 120;
+        const maxMissileRange = cls === 'aa' ? 620 : bot.stats.drive === 'air' ? 520 : 420;
+        const guidedBand = distToTarget > 55 && distToTarget < maxMissileRange;
+        const pointBlank = !dualWeapon && distToTarget >= 40 && distToTarget < 120;
+        const boreLimit = dualWeapon ? 0.24 : 0.05;
+        const lockNeed = cls === 'aa' || bot.stats.drive === 'air' ? 1.1 : 2.2;
         intent.fireCannon =
           losClear &&
-          brain.losLockTimer >= 2.2 &&
-          boreAngle <= 0.05 &&
+          brain.losLockTimer >= lockNeed &&
+          boreAngle <= boreLimit &&
           ((guidedBand && seekerLocked) || pointBlank);
       } else {
         // Forgiving bot fire: requires 2.2s continuous LOS lock, range < 340m
@@ -907,17 +1022,21 @@ export class BotAIManager {
           boreAngle <= 0.16;
       }
 
-      // Occasional short coaxial MG / IFV autocannon tracer bursts
-      const mgPeriod = bot.stats.vehicleClass === 'ifv' ? 4.8 : 6.5;
-      const mgBurstLen = bot.stats.vehicleClass === 'ifv' ? 0.65 : 0.42;
+      // Coaxial MG / IFV autocannon / AA twin 35mm flak / Helicopter gun bursts
+      const isAA = cls === 'aa';
+      const isAir = bot.stats.drive === 'air';
+      const mgPeriod = isAA ? 2.4 : isAir ? 3.2 : cls === 'ifv' ? 4.8 : 6.5;
+      const mgBurstLen = isAA ? 1.15 : isAir ? 0.95 : cls === 'ifv' ? 0.65 : 0.42;
+      const mgRange = isAA ? (target.stats.drive === 'air' ? 440 : 250) : isAir ? 280 : 135;
+      const mgLockNeed = isAA || isAir ? 0.8 : 1.6;
       brain.mgCycleTimer = (brain.mgCycleTimer + safeDt) % mgPeriod;
       intent.fireMG =
         bot.stats.hasCoaxMG &&
         !bot.mgOverheated &&
         losClear &&
-        brain.losLockTimer >= 1.6 &&
-        distToTarget < 135 &&
-        boreAngle <= 0.22 &&
+        brain.losLockTimer >= mgLockNeed &&
+        distToTarget < mgRange &&
+        boreAngle <= 0.24 &&
         brain.mgCycleTimer < mgBurstLen;
     }
 

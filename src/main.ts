@@ -45,6 +45,7 @@ import { HitCam } from './game/HitCam';
 import { auditThreeObject, type AuditIssue } from './game/SceneAudit';
 import type {
   DamageEvent,
+  GameModeSize,
   HUDTelemetry,
   MinimapObstacle,
   MinimapUnit,
@@ -138,6 +139,7 @@ function markerCodeForClass(cls: VehicleClass): string {
   if (cls === 'humvee') return 'Humvee';
   if (cls === 'rocket') return 'Rocket';
   if (cls === 'support') return 'Drone Carrier';
+  if (cls === 'aa') return 'Anti-Air';
   if (cls === 'littlebird') return 'Little Bird';
   if (cls === 'apache') return 'Apache';
   return 'MBT';
@@ -234,6 +236,8 @@ async function bootstrap(): Promise<void> {
 
   let controllerRef: PlayerController | null = null;
   let swapPlayerClassFn: ((cls: VehicleClass) => void) | null = null;
+  let setTeamSizeFn: ((size: GameModeSize) => void) | null = null;
+  let selfDestructFn: (() => void) | null = null;
   let startRoomFn: ((host: boolean, code: string) => void) | null = null;
   let leaveRoomFn: (() => void) | null = null;
   let room: DuelRoom | null = null;
@@ -247,6 +251,12 @@ async function bootstrap(): Promise<void> {
     },
     onSelectVehicleClass: (cls) => {
       swapPlayerClassFn?.(cls);
+    },
+    onSelectTeamSize: (size) => {
+      setTeamSizeFn?.(size);
+    },
+    onSelfDestruct: () => {
+      selfDestructFn?.();
     },
     onDuelRequest: (host, code) => startRoomFn?.(host, code),
     onDuelLeave: () => leaveRoomFn?.(),
@@ -352,12 +362,68 @@ async function bootstrap(): Promise<void> {
   let remoteClass: VehicleClass | null = null;
   let wirePitch = 0, wireRoll = 0, wireDx = 0, wireDy = 0, wireEdges = 0, wireSlot = -1, wireShot = false;
   let snapshotTimer = 0;
+  let guestSendTimer = 0;
+  let pendingMenuSelfDestruct = false;
+  let pendingGuestFlare = false;
+  let pendingGuestSD = false;
   swapPlayerClassFn = (cls) => {
     desiredClass = cls;
     if (!duelActive || room?.host) match.selectHumanClass(cls);
     if (!duelActive || duelBattle) return;
     if (room?.host) sendDuelSnapshot();
     else room?.send([9, DUEL_CLASSES.indexOf(cls)], true);
+  };
+  const rebuildBotTracking = () => {
+    bots.splice(0, bots.length, ...match.tanks.slice(1));
+    match.forEachTankEver(bindTank);
+    markerLayer.replaceChildren();
+    unitMarkers.length = 0;
+    minimapUnits.length = 0;
+    riverSidePrev.length = 0;
+    riverCrossings.length = 0;
+    for (const bot of bots) {
+      const isAlly = bot.team === match.human.team;
+      const m = buildUnitMarker(isAlly, bot.callsign, bot.stats.vehicleClass);
+      markerLayer.appendChild(m.el);
+      unitMarkers.push(m);
+      minimapUnits.push({
+        x: bot.position.x,
+        z: bot.position.z,
+        yaw: bot.hullYaw,
+        alive: bot.alive,
+        ally: isAlly,
+        spotted: false,
+      });
+      riverSidePrev.push([0, 0]);
+      riverCrossings.push([0, 0]);
+    }
+  };
+  match.onBotReplaced = (botIndex, tank) => {
+    bindTank(tank);
+    if (botIndex >= 0 && botIndex < bots.length) {
+      bots[botIndex] = tank;
+      const m = unitMarkers[botIndex];
+      if (m && !m.isAlly) m.codeEl.textContent = markerCodeForClass(tank.stats.vehicleClass);
+    }
+  };
+  setTeamSizeFn = (size) => {
+    if (duelActive || duelRoster) return;
+    droneManager.reset();
+    botAI.reset();
+    match.setTeamSize(size);
+    rebuildBotTracking();
+    kills = deaths = 0;
+  };
+  selfDestructFn = () => {
+    if (!controllerRef) return;
+    if (duelActive && !room?.host) {
+      pendingGuestSD = true;
+    } else {
+      pendingMenuSelfDestruct = true;
+    }
+    controllerRef.setEngaged(true);
+    controllerRef.requestLock();
+    hud.setBriefingVisible(false);
   };
 
   const controller = new PlayerController(camera, canvas);
@@ -579,6 +645,14 @@ async function bootstrap(): Promise<void> {
     onWreckSmoke: (pos: Vec3) => {
       effects.spawnWreckSmoke(pos);
     },
+    onDeployFlare: (tank: Tank) => {
+      effects.spawnFlareBurst(tank.position, tank.velocity, tank.hullYaw, tank.team, tank.stats.drive === 'air');
+      if (duelActive && room?.host) room.send([5, Number(tank.team === 'red')], true);
+    },
+    onCrashExplosion: (pos: Vec3) => {
+      effects.spawnExplosion(pos, _projScratch.set(0, 1, 0), 1.45, 'tank_kill');
+      destruction.applyBlast(pos, 7, 14);
+    },
   };
 
   let lastFrameTime = performance.now();
@@ -623,7 +697,7 @@ async function bootstrap(): Promise<void> {
       wirePitch += clamp(data[16], -3, 3); wireRoll += clamp(data[17], -3, 3);
       wireDx += clamp(data[19], -2000, 2000); wireDy += clamp(data[20], -2000, 2000);
       if (data[14] === 0 || data[14] === 1) wireSlot = data[14];
-      wireEdges |= (data[24] | 0) & 3;
+      wireEdges |= (data[24] | 0) & 15;
       wireShot ||= data[12] === 1;
       return;
     }
@@ -656,6 +730,9 @@ async function bootstrap(): Promise<void> {
       }
     } else if (data[0] === 4 && numberPacket(data, 2) && duelObstacles[data[1]]) {
       world.damageObstacle(duelObstacles[data[1]], 100000);
+    } else if (duelBattle && data[0] === 5 && numberPacket(data, 2)) {
+      const src = match.tanks[data[1] === 0 ? 1 : 0];
+      if (src) effects.spawnFlareBurst(src.position, src.velocity, src.hullYaw, src.team, src.stats.drive === 'air');
     }
   };
 
@@ -838,20 +915,34 @@ async function bootstrap(): Promise<void> {
     };
     const guest = duelActive && !room?.host;
     if (guest) {
-      const a = playerIntent?.aimPoint, o = playerIntent?.aimRayOrigin;
-      const side = Number(keys.has('KeyA') || keys.has('ArrowLeft')) - Number(keys.has('KeyD') || keys.has('ArrowRight'));
-      room?.send([0, DUEL_CLASSES.indexOf(desiredClass), Number(isDeployed),
-        playerIntent?.throttle ?? 0, playerIntent?.steer ?? 0, Number(!!playerIntent?.brake),
-        a?.x ?? 0, a?.y ?? 0, a?.z ?? 0, o?.x ?? 0, o?.y ?? 0, o?.z ?? 0,
-        Number(!!playerIntent?.fireCannon), Number(!!playerIntent?.fireMG), playerIntent?.selectShell ?? -1,
-        playerIntent?.flightYaw ?? 10, playerIntent?.flightPitchDelta ?? 0, playerIntent?.flightRollDelta ?? 0,
-        playerIntent?.collectiveAdjust ?? 0, dmx.dx, dmx.dy, side, Number(droneInput.up) - Number(droneInput.down),
-        Number(droneInput.fire), Number(dEdges.lmb) | (Number(dEdges.rmb) << 1)]);
+      if (playerIntent?.deployFlare) pendingGuestFlare = true;
+      if (playerIntent?.selfDestruct) pendingGuestSD = true;
+      guestSendTimer -= dt;
+      const edgeBits = Number(dEdges.lmb) | (Number(dEdges.rmb) << 1) | (Number(pendingGuestFlare) << 2) | (Number(pendingGuestSD) << 3);
+      const urgent = edgeBits !== 0 || playerIntent?.selectShell === 0 || playerIntent?.selectShell === 1 || !!playerIntent?.fireCannon;
+      if (urgent || guestSendTimer <= 0) {
+        guestSendTimer = 1 / 30;
+        const a = playerIntent?.aimPoint, o = playerIntent?.aimRayOrigin;
+        const side = Number(keys.has('KeyA') || keys.has('ArrowLeft')) - Number(keys.has('KeyD') || keys.has('ArrowRight'));
+        room?.send([0, DUEL_CLASSES.indexOf(desiredClass), Number(isDeployed),
+          playerIntent?.throttle ?? 0, playerIntent?.steer ?? 0, Number(!!playerIntent?.brake),
+          a?.x ?? 0, a?.y ?? 0, a?.z ?? 0, o?.x ?? 0, o?.y ?? 0, o?.z ?? 0,
+          Number(!!playerIntent?.fireCannon), Number(!!playerIntent?.fireMG), playerIntent?.selectShell ?? -1,
+          playerIntent?.flightYaw ?? 10, playerIntent?.flightPitchDelta ?? 0, playerIntent?.flightRollDelta ?? 0,
+          playerIntent?.collectiveAdjust ?? 0, dmx.dx, dmx.dy, side, Number(droneInput.up) - Number(droneInput.down),
+          Number(droneInput.fire), edgeBits], edgeBits !== 0);
+        pendingGuestFlare = false;
+        pendingGuestSD = false;
+      }
       for (const tank of allTanks) tank.animateDuelReplica(dt);
     } else {
+      if (pendingMenuSelfDestruct) {
+        pendingMenuSelfDestruct = false;
+        human.selfDestruct(tankCallbacks.onCrashExplosion);
+      }
       human.stepKinematics(dt, isDeployed ? playerIntent : null, world, allTanks, tankCallbacks);
       if (duelActive) {
-        const latest = remoteInput && performance.now() - remoteAt < 650 ? remoteInput : null;
+        const latest = remoteInput && performance.now() - remoteAt < 1500 ? remoteInput : null;
         const cls = latest ? DUEL_CLASSES[latest[1]] : null;
         if (cls && cls !== remoteClass) {
           remoteClass = cls;
@@ -862,10 +953,14 @@ async function bootstrap(): Promise<void> {
         const intent: TankIntent | null = latest?.[2] === 1 ? {
           throttle: clamp(latest[3], -1, 1), steer: clamp(latest[4], -1, 1), brake: latest[5] === 1,
           aimPoint: remoteAim.set(latest[6], latest[7], latest[8]), aimRayOrigin: remoteOrigin.set(latest[9], latest[10], latest[11]),
-          fireCannon: wireShot, fireMG: latest[13] === 1, selectShell: wireSlot === 0 || wireSlot === 1 ? wireSlot : null,
+          fireCannon: wireShot || latest[12] === 1, fireMG: latest[13] === 1, selectShell: wireSlot === 0 || wireSlot === 1 ? wireSlot : null,
           flightYaw: Math.abs(latest[15]) <= Math.PI ? latest[15] : undefined,
           flightPitchDelta: clamp(wirePitch, -3, 3), flightRollDelta: clamp(wireRoll, -3, 3),
           collectiveAdjust: clamp(latest[18], -1, 1),
+          deployFlare: (wireEdges & 4) !== 0,
+          selfDestruct: (wireEdges & 8) !== 0,
+        } : (wireEdges & 8) !== 0 ? {
+          throttle: 0, steer: 0, brake: true, aimPoint: remoteAim, fireCannon: false, fireMG: false, selfDestruct: true,
         } : null;
         const airborne = droneManager.drones.find((d) => d.team === opponent.team && d.alive && d.health > 0);
         opponent.stepKinematics(dt, airborne ? null : intent, world, allTanks, tankCallbacks);
@@ -887,7 +982,7 @@ async function bootstrap(): Promise<void> {
         wireShot = false;
         wireSlot = -1;
       } else {
-        const aiIntents = isDeployed ? botAI.update(dt, bots, allTanks, world) : null;
+        const aiIntents = isDeployed ? botAI.update(dt, bots, allTanks, world, (t) => ballistics.hasIncomingGuidedMissile(t)) : null;
         for (const bot of bots) bot.stepKinematics(dt, aiIntents?.get(bot.id) ?? null, world, allTanks, tankCallbacks);
       }
     }
@@ -957,7 +1052,7 @@ async function bootstrap(): Promise<void> {
       _lastFpvQuat.copy(_fpvQuat);
     }
 
-    ballistics.update(dt, world, allTanks, handleDamage, destruction.getDecoyPoints());
+    ballistics.update(dt, world, allTanks, handleDamage, destruction.getDecoyPoints(), effects.getFlareDecoys());
     if (!guest) match.update(dt);
     if (duelActive && room?.host) {
       bots[0] = match.tanks[1];
@@ -990,7 +1085,8 @@ async function bootstrap(): Promise<void> {
             if (!ally.alive || ally.team !== human.team) continue;
             const sdx = ally.position.x - e.position.x;
             const sdz = ally.position.z - e.position.z;
-            if (sdx * sdx + sdz * sdz <= 48400) {
+            const spotRange = ally.stats.vehicleClass === 'humvee' ? 380 : ally.stats.vehicleClass === 'aa' ? 320 : 220;
+            if (sdx * sdx + sdz * sdz <= spotRange * spotRange) {
               u.spotted = true;
               break;
             }
@@ -1076,7 +1172,8 @@ async function bootstrap(): Promise<void> {
     preview.update(!isDeployed && !cameraOverrideActive, desiredClass, playerTank.team, camera);
     projectWorldToScreen(controller.commanderAimWorld, camera, vw, vh, commanderAimScreen, _projScratch);
 
-    if (playerTank.stats.drive === 'air' && playerTank.selectedShellIndex === 1) {
+    const playerDualWeapon = Boolean(playerTank.stats.hasMainCannon && playerTank.stats.salvoSize && playerTank.stats.hasCoaxMG);
+    if (playerDualWeapon && playerTank.selectedShellIndex === 1) {
       playerTank.getCoaxWorld(_muzzlePos, _muzzleDir);
     } else {
       playerTank.getMuzzleWorld(_muzzlePos, _muzzleDir);
@@ -1179,6 +1276,11 @@ async function bootstrap(): Promise<void> {
       cannonCooldownSec: playerTank.cannonCooldown,
       rocketsLeft: playerTank.rocketsLeft,
       salvoSize: playerTank.stats.salvoSize,
+      flaresLeft: playerTank.flaresLeft,
+      flaresMax: playerTank.stats.flareCapacity ?? 0,
+      flareCooldownSec: playerTank.flareCooldown,
+      missileWarning: ballistics.hasIncomingGuidedMissile(playerTank),
+      selfDestructProgress: controller.selfDestructProgress,
       shellSpeedMs: activeShell.muzzleSpeed,
       mgHeat: playerTank.mgHeat,
       mgOverheated: playerTank.mgOverheated,
@@ -2255,7 +2357,7 @@ async function bootstrap(): Promise<void> {
     },
     runThreeAudit: () => {
       const results: Record<string, AuditIssue[]> = {};
-      const testClasses: VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'littlebird', 'apache'];
+      const testClasses: VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache'];
       for (const cls of testClasses) {
         const tempTank = new Tank(`audit_${cls}`, 'blue', cls, assets, new Vec3(0, 0, 0), 0, false, 'Audit');
         results[cls] = auditThreeObject(tempTank.root, {

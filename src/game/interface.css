@@ -175,6 +175,105 @@
   margin: 4px 12px 0 0;
 }
 .fcs-room-exit { margin-top: 5px; }
+.fcs-team-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+.fcs-team-picker[hidden] { display: none; }
+.fcs-team-picker-label {
+  font: 650 12px / 1.2 system-ui, sans-serif;
+  color: var(--briefing-muted);
+  margin-right: 4px;
+}
+.fcs-team-picker button {
+  padding: 5px 11px;
+  border: 1px solid #577175;
+  background: #172e34;
+  color: #cfe0dc;
+  font: 700 12px / 1.2 var(--hud-font-mono);
+  cursor: pointer;
+}
+.fcs-team-picker button:hover { background: #264249; }
+.fcs-team-picker button[aria-pressed="true"] {
+  background: #e5c384;
+  border-color: #e5c384;
+  color: #15272a;
+}
+.fcs-self-destruct-btn {
+  padding: 9px 14px;
+  border: 1px solid rgba(255, 135, 113, 0.65);
+  background: rgba(122, 34, 24, 0.45);
+  color: #ffd5cd;
+  font: 700 13px / 1.2 var(--hud-font-display);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  min-height: 46px;
+}
+.fcs-self-destruct-btn:hover { background: rgba(178, 48, 34, 0.72); color: #fff; }
+.fcs-self-destruct-btn[hidden] { display: none; }
+.fcs-missile-warn {
+  position: fixed;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 22;
+  padding: 6px 16px;
+  background: rgba(168, 28, 18, 0.92);
+  border: 1px solid #ff9d8a;
+  color: #fff3ea;
+  font: 800 13px / 1.2 var(--hud-font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  pointer-events: none;
+  display: none;
+}
+.fcs-missile-warn.is-active { display: block; }
+.fcs-sd-hold {
+  position: fixed;
+  top: 108px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 22;
+  width: 220px;
+  padding: 6px 10px;
+  background: rgba(16, 30, 34, 0.94);
+  border: 1px solid rgba(255, 135, 113, 0.75);
+  color: #ffd5cd;
+  font: 700 11px / 1.2 var(--hud-font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  text-align: center;
+  pointer-events: none;
+  display: none;
+}
+.fcs-sd-hold.is-active { display: block; }
+.fcs-sd-track {
+  margin-top: 5px;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.14);
+}
+.fcs-sd-fill {
+  height: 100%;
+  width: 0%;
+  background: #ff775e;
+}
+.fcs-flare-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: var(--hud-type);
+  color: var(--fcs-text-2);
+  padding-top: 2px;
+}
+.fcs-flare-val {
+  font-family: var(--hud-font-mono);
+  font-weight: 700;
+  color: var(--fcs-accent);
+}
+.fcs-flare-val.is-cooling { color: var(--fcs-text-3); }
 .fcs-briefing-modal :focus-visible { outline: 2px solid #f5ecda; outline-offset: 2px; }
 #hud-root.is-briefing :is(.fcs-commander-aim, .fcs-gunner-bore, .fcs-lockbox, .fcs-fpv) { visibility: hidden; }
 

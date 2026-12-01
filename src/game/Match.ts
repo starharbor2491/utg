@@ -2,7 +2,7 @@ import type { Entity } from 'playcanvas';
 import type { Vec3 } from './engine/math';
 import { Tank } from './Tank';
 import type { LoadedGameAssets } from './AssetLoader';
-import type { DamageEvent, Team, TerrainQuery, TankEntity, VehicleClass } from './types';
+import type { DamageEvent, GameModeSize, Team, TerrainQuery, TankEntity, VehicleClass } from './types';
 
 export interface MatchFeedEntry {
   id: number;
@@ -22,14 +22,25 @@ const BASE_RED = { x: 0, z: 420 };
 const SPAWN_RADIUS_MIN = 0;
 const SPAWN_RADIUS_MAX = 35;
 
-const BLUE_BOT_CLASSES: readonly VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'support'];
-const RED_BOT_CLASSES: readonly VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support'];
+const ALL_BOT_CLASSES: readonly VehicleClass[] = [
+  'normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache',
+];
+const ROSTER_BY_MODE: Record<GameModeSize, { blue: readonly VehicleClass[]; red: readonly VehicleClass[] }> = {
+  '2v2': { blue: ['aa'], red: ['normal', 'littlebird'] },
+  '3v3': { blue: ['aa', 'littlebird'], red: ['normal', 'aa', 'apache'] },
+  '6v6': {
+    blue: ['normal', 'aa', 'ifv', 'littlebird', 'support'],
+    red: ['heavy', 'aa', 'humvee', 'rocket', 'apache', 'littlebird'],
+  },
+};
 
 export class Match {
   readonly score = { blue: 0, red: 0 };
   /** tanks[0] is always the human's current vehicle; tanks[1..] are the bots. */
   readonly tanks: Tank[] = [];
   readonly feed: MatchFeedEntry[] = [];
+  public teamSize: GameModeSize = '6v6';
+  public onBotReplaced?: (botIndex: number, tank: Tank) => void;
 
   private readonly scene: Entity;
   private readonly world: TerrainQuery;
@@ -38,6 +49,7 @@ export class Match {
   private pendingClass: VehicleClass | null = null;
   private feedId = 0;
   private readonly _avoid: Vec3[] = [];
+  private botRotationCursor = 0;
 
   private duelVehicles: [Map<VehicleClass, Tank>, Map<VehicleClass, Tank>] | null = null;
   private duelPending: [VehicleClass | null, VehicleClass | null] = [null, null];
@@ -56,6 +68,7 @@ export class Match {
       humvee: new Tank('you_humvee', 'blue', 'humvee', assets, spawn, blueYaw, true, 'You'),
       rocket: new Tank('you_rocket', 'blue', 'rocket', assets, spawn, blueYaw, true, 'You'),
       support: new Tank('you_support', 'blue', 'support', assets, spawn, blueYaw, true, 'You'),
+      aa: new Tank('you_aa', 'blue', 'aa', assets, spawn, blueYaw, true, 'You'),
       littlebird: new Tank('you_littlebird', 'blue', 'littlebird', assets, spawn, blueYaw, true, 'You'),
       apache: new Tank('you_apache', 'blue', 'apache', assets, spawn, blueYaw, true, 'You'),
     };
@@ -63,8 +76,34 @@ export class Match {
     this.tanks.push(this.humanVehicles.normal);
     scene.addChild(this.humanVehicles.normal.root);
 
-    this._spawnTeamBots('blue', BLUE_BOT_CLASSES, 'Anvil', 2, assets);
-    this._spawnTeamBots('red', RED_BOT_CLASSES, 'Viper', 1, assets);
+    this._spawnFreePlayBots(this.teamSize);
+  }
+
+  public setTeamSize(size: GameModeSize): void {
+    if (this.duelVehicles) return;
+    this.teamSize = size;
+    // Remove existing bots (keep human at tanks[0])
+    for (let i = 1; i < this.tanks.length; i++) {
+      this.scene.removeChild(this.tanks[i].root);
+    }
+    this.tanks.length = 1;
+    this.score.blue = this.score.red = 0;
+    this.feed.length = 0;
+    const sp = this._spawnPoint('blue', null);
+    const yaw = this._yawTowardEnemyBase('blue');
+    if (this.pendingClass !== null && this.pendingClass !== this.humanClass) {
+      this._swapHumanVehicle(this.pendingClass, sp, yaw);
+      this.pendingClass = null;
+    } else {
+      this.human.respawnAt(sp, yaw);
+    }
+    this._spawnFreePlayBots(size);
+  }
+
+  private _spawnFreePlayBots(size: GameModeSize): void {
+    const roster = ROSTER_BY_MODE[size];
+    this._spawnTeamBots('blue', roster.blue, 'Anvil', 2, this.assets);
+    this._spawnTeamBots('red', roster.red, 'Viper', 1, this.assets);
   }
 
   get human(): Tank {
@@ -252,6 +291,18 @@ export class Match {
       }
       this.pendingClass = null;
       return;
+    }
+    const idx = this.tanks.indexOf(tank);
+    if (idx > 0 && this.teamSize !== '6v6') {
+      const nextCls = ALL_BOT_CLASSES[this.botRotationCursor++ % ALL_BOT_CLASSES.length];
+      if (nextCls !== tank.stats.vehicleClass) {
+        this.scene.removeChild(tank.root);
+        const nextBot = new Tank(tank.id, tank.team, nextCls, this.assets, sp, yaw, false, tank.callsign);
+        this.scene.addChild(nextBot.root);
+        this.tanks[idx] = nextBot;
+        this.onBotReplaced?.(idx - 1, nextBot);
+        return;
+      }
     }
     tank.respawnAt(sp, yaw);
   }

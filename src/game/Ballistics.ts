@@ -3,8 +3,8 @@ import { cylinder, Geo } from './engine/geometry';
 import { enableInstanceColor, InstancedMesh } from './engine/instancing';
 import { unlit } from './engine/materials';
 import { composeMat, Mat4, negate, Quat, quatFromUnitVectors, Vec3 } from './engine/math';
-import type { DamageEvent, ShellSpec, TankEntity, TerrainQuery } from './types';
-import type { EffectsManager } from './Effects';
+import type { DamageEvent, ShellSpec, TankEntity, Team, TerrainQuery } from './types';
+import type { EffectsManager, FlareDecoyPoint } from './Effects';
 
 export const GRAVITY = 9.81;
 
@@ -751,11 +751,22 @@ export class BallisticsManager {
    * round's velocity; wreck decoys can steal the seeker every 0.2 s.
    * Modifies `vel` in place before stepProjectile integrates.
    */
+  public hasIncomingGuidedMissile(tank: TankEntity): boolean {
+    if (!tank.alive) return false;
+    for (let i = 0; i < SHELL_POOL_SIZE; i++) {
+      const s = this.shells[i];
+      if (!s.active || !s.guide || s.guide.lost || s.guide.hasDecoy) continue;
+      if (s.guide.entity === tank) return true;
+    }
+    return false;
+  }
+
   private _applyGuidance(
     s: ShellSlot,
     vel: Vec3,
     tanks: readonly TankEntity[],
     decoyPoints: readonly { x: number; y: number; z: number }[] | undefined,
+    flareDecoys: readonly FlareDecoyPoint[] | undefined,
     dt: number
   ): void {
     const g = s.guide;
@@ -815,6 +826,33 @@ export class BallisticsManager {
     if (this._gTo.dot(this._gVelDir) < coneCos) {
       g.lost = true;
       return;
+    }
+
+    // Active countermeasure flares: high-intensity IR decoys pull guided missiles away immediately
+    if (gd.decoyable && !g.hasDecoy && g.entity && flareDecoys && flareDecoys.length > 0) {
+      const targetTeam = g.entity.team;
+      const cosFlare = Math.cos((45 * Math.PI) / 180);
+      for (let i = 0; i < flareDecoys.length; i++) {
+        const fl = flareDecoys[i];
+        const fdx = fl.x - tx, fdy = fl.y - ty, fdz = fl.z - tz;
+        const nearTarget = fdx * fdx + fdy * fdy + fdz * fdz < 75 * 75;
+        this._gLosRate.set(fl.x - s.px, fl.y - s.py, fl.z - s.pz);
+        const fd = this._gLosRate.length();
+        if (fd < 1 || fd > dist + 40) continue;
+        this._gLosRate.mulScalar(1 / fd);
+        if (!nearTarget && this._gLosRate.dot(this._gTo) < cosFlare) continue;
+        const chance = fl.team === targetTeam ? 1 - Math.exp(-8.5 * dt) : 1 - Math.exp(-3.5 * dt);
+        if (Math.random() < chance) {
+          g.hasDecoy = true;
+          g.entity = null;
+          g.decoyX = fl.x;
+          g.decoyY = fl.y;
+          g.decoyZ = fl.z;
+          g.hasPrevLos = false;
+          if (s.shooter?.isHuman) this.guidedDecoys++;
+          break;
+        }
+      }
     }
 
     // Wreck decoy scan every 0.2 s (only while tracking a live entity)
@@ -891,7 +929,8 @@ export class BallisticsManager {
     world: TerrainQuery,
     tanks: readonly TankEntity[],
     onDamage: (ev: DamageEvent) => void,
-    decoyPoints?: readonly { x: number; y: number; z: number }[]
+    decoyPoints?: readonly { x: number; y: number; z: number }[],
+    flareDecoys?: readonly FlareDecoyPoint[]
   ): void {
     const stepDt = Math.min(Math.max(dt, 0), 0.05);
     if (stepDt === 0) return;
@@ -916,7 +955,7 @@ export class BallisticsManager {
       this._prevPos.set(s.px, s.py, s.pz);
       this._flyPos.set(s.px, s.py, s.pz);
       this._flyVel.set(s.vx, s.vy, s.vz);
-      this._applyGuidance(s, this._flyVel, tanks, decoyPoints, stepDt);
+      this._applyGuidance(s, this._flyVel, tanks, decoyPoints, flareDecoys, stepDt);
       this._updateMissProbe(s);
       stepProjectile(this._flyPos, this._flyVel, s.shellSpec ?? undefined, s.age, stepDt);
       s.px = this._flyPos.x;
@@ -949,6 +988,8 @@ export class BallisticsManager {
       // Check living tank intersections
       let hitTank: TankEntity | null = null;
       let bestTankDist = Infinity;
+      let proxAirburstDist = Infinity;
+      const proxR = s.shellSpec?.proximityRadius ?? 0;
       for (let tIdx = 0; tIdx < tanks.length; tIdx++) {
         const tank = tanks[tIdx];
         if (!tank.alive || tank.team === s.shooter?.team) continue;
@@ -956,6 +997,17 @@ export class BallisticsManager {
         if (tHit !== null && tHit < bestTankDist) {
           bestTankDist = tHit;
           hitTank = tank;
+        } else if (proxR > 0 && tank.stats.drive === 'air' && hitTank === null) {
+          tank.getCenterMassWorld(this._victimCenter);
+          const ox = this._victimCenter.x - this._prevPos.x;
+          const oy = this._victimCenter.y - this._prevPos.y;
+          const oz = this._victimCenter.z - this._prevPos.z;
+          const proj = Math.max(0, Math.min(segLen, ox * this._segDir.x + oy * this._segDir.y + oz * this._segDir.z));
+          const dx = ox - this._segDir.x * proj, dy = oy - this._segDir.y * proj, dz = oz - this._segDir.z * proj;
+          const trigR = proxR + tank.stats.hitRadius * 0.4;
+          if (dx * dx + dy * dy + dz * dz <= trigR * trigR && proj < proxAirburstDist) {
+            proxAirburstDist = proj;
+          }
         }
       }
 
@@ -1010,7 +1062,7 @@ export class BallisticsManager {
         continue;
       }
 
-      if (hitTank !== null || worldHit !== null || waterDist < Infinity) {
+      if (hitTank !== null || worldHit !== null || waterDist < Infinity || proxAirburstDist < Infinity) {
         s.active = false;
         if (s.shooter) {
           this._attackerPos.copy(s.shooter.position);
@@ -1020,7 +1072,7 @@ export class BallisticsManager {
 
         let directVictim: TankEntity | null = null;
 
-        if (hitTank !== null && bestTankDist <= Math.min(worldDist, waterDist)) {
+        if (hitTank !== null && bestTankDist <= Math.min(worldDist, waterDist, proxAirburstDist)) {
           // Direct hit on enemy/player armor!
           directVictim = hitTank;
           this._hitPoint.copy(this._prevPos).addScaled(this._segDir, bestTankDist);
@@ -1059,6 +1111,10 @@ export class BallisticsManager {
             killed ? 1.38 : s.explosionScale,
             killed ? 'tank_kill' : 'he_armor'
           );
+        } else if (proxAirburstDist < Math.min(worldDist, waterDist)) {
+          this._hitPoint.copy(this._prevPos).addScaled(this._segDir, proxAirburstDist);
+          this._hitNormal.set(0, 1, 0);
+          this.effects.spawnExplosion(this._hitPoint, this._hitNormal, Math.max(0.7, s.explosionScale), 'he_armor');
         } else if (impactIsWater && (!worldHit || waterDist <= worldHit.distance)) {
           // Shell stops at the surface: splash + reduced HE detonation in the water
           const wHitX = this._prevPos.x + this._segDir.x * waterDist;
@@ -1169,6 +1225,8 @@ export class BallisticsManager {
 
       let hitTank: TankEntity | null = null;
       let bestTankDist = Infinity;
+      let mgProxDist = Infinity;
+      const mgProxR = m.beltSpec?.proximityRadius ?? 0;
       for (let tIdx = 0; tIdx < tanks.length; tIdx++) {
         const tank = tanks[tIdx];
         if (!tank.alive || tank.team === m.shooter?.team) continue;
@@ -1176,6 +1234,17 @@ export class BallisticsManager {
         if (tHit !== null && tHit < bestTankDist) {
           bestTankDist = tHit;
           hitTank = tank;
+        } else if (mgProxR > 0 && tank.stats.drive === 'air' && hitTank === null) {
+          tank.getCenterMassWorld(this._victimCenter);
+          const ox = this._victimCenter.x - this._prevPos.x;
+          const oy = this._victimCenter.y - this._prevPos.y;
+          const oz = this._victimCenter.z - this._prevPos.z;
+          const proj = Math.max(0, Math.min(segLen, ox * this._segDir.x + oy * this._segDir.y + oz * this._segDir.z));
+          const dx = ox - this._segDir.x * proj, dy = oy - this._segDir.y * proj, dz = oz - this._segDir.z * proj;
+          const trigR = mgProxR + tank.stats.hitRadius * 0.4;
+          if (dx * dx + dy * dy + dz * dz <= trigR * trigR && proj < mgProxDist) {
+            mgProxDist = proj;
+          }
         }
       }
 
@@ -1209,7 +1278,7 @@ export class BallisticsManager {
         continue;
       }
 
-      if (hitTank !== null || worldHit !== null || mgWaterHit) {
+      if (hitTank !== null || worldHit !== null || mgWaterHit || mgProxDist < Infinity) {
         m.active = false;
         if (m.shooter) {
           this._attackerPos.copy(m.shooter.position);
@@ -1217,7 +1286,7 @@ export class BallisticsManager {
           this._attackerPos.set(m.originX, m.originY, m.originZ);
         }
 
-        if (hitTank !== null && bestTankDist <= Math.min(worldDist, mgWaterDist)) {
+        if (hitTank !== null && bestTankDist <= Math.min(worldDist, mgWaterDist, mgProxDist)) {
           this._hitPoint.copy(this._prevPos).addScaled(this._segDir, bestTankDist);
           hitTank.getCenterMassWorld(this._victimCenter);
           this._hitNormal.sub2(this._hitPoint, this._victimCenter);
@@ -1254,6 +1323,35 @@ export class BallisticsManager {
           }
           if (killed) {
             this.effects.spawnExplosion(this._victimCenter, this._up, 1.3, 'tank_kill');
+          }
+        } else if (mgProxDist < Math.min(worldDist, mgWaterDist)) {
+          this._hitPoint.copy(this._prevPos).addScaled(this._segDir, mgProxDist);
+          this._hitNormal.set(0, 1, 0);
+          this.effects.spawnExplosion(this._hitPoint, this._hitNormal, 0.42, 'he_armor');
+          const rAir = Math.max(m.splashRadius, mgProxR + 1.5);
+          if (!this.visualOnly && rAir > 0) {
+            for (let tIdx = 0; tIdx < tanks.length; tIdx++) {
+              const tank = tanks[tIdx];
+              if (!tank.alive || tank.team === m.shooter?.team) continue;
+              tank.getCenterMassWorld(this._splashCenter);
+              const d = Math.max(0, this._hitPoint.distance(this._splashCenter) - tank.stats.hitRadius * 0.45);
+              if (d < rAir) {
+                const sDmg = Math.max(m.splashDamage, m.directDamage * 0.85) * (1 - d / rAir);
+                if (sDmg >= 0.5) {
+                  const sKilled = tank.takeDamage(sDmg, this._hitPoint.clone(), this._attackerPos, this._segDir, 'mg', m.beltSpec ?? undefined, { attacker: m.shooter, blastCenter: this._hitPoint, blastRadius: rAir });
+                  onDamage({
+                    victim: tank,
+                    attacker: m.shooter,
+                    amount: sDmg,
+                    killed: sKilled,
+                    hitPoint: this._hitPoint.clone(),
+                    weapon: 'mg',
+                    xrayReport: tank.lastXRayReport,
+                  });
+                  if (sKilled) this.effects.spawnExplosion(this._splashCenter, this._up, 1.3, 'tank_kill');
+                }
+              }
+            }
           }
         } else if (mgWaterHit && (!worldHit || mgWaterDist <= worldHit.distance)) {
           const wHitX = this._prevPos.x + this._segDir.x * mgWaterDist;

@@ -88,7 +88,7 @@ export class VehiclePreview {
       let exhibit = this.exhibits.get(key);
       if (!exhibit) {
         const rig = instantiateTankRig(this.assets, cls, team);
-        const elevation = cls === 'rocket' ? 0.25 : 0;
+        const elevation = cls === 'rocket' ? 0.25 : cls === 'aa' ? 0.24 : 0;
         rig.root.setPosition(this.floor);
         this.scene.addChild(rig.root);
         rig.gunPivot.setLocalEulerAngles(-elevation * 180 / Math.PI, 0, 0);

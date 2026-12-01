@@ -1,11 +1,20 @@
 import { Peer, type DataConnection } from 'peerjs';
 import type { VehicleClass } from './types';
 
-export const DUEL_CLASSES: readonly VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'littlebird', 'apache'];
-const PREFIX = 'utg-duel-v2-';
+export const DUEL_CLASSES: readonly VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache'];
+const PREFIX = 'utg-duel-v3-';
 const READY = 5, LOBBY = 6, ACK_START = 7, START = 8;
 const COUNTDOWN_MS = 3000;
 const ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:global.stun.twilio.com:3478' },
+  ],
+  iceCandidatePoolSize: 4,
+};
 export type DuelStatus = 'connecting' | 'waiting' | 'connected' | 'error' | 'closed';
 export interface DuelLobbyView {
   localReady: boolean;
@@ -36,6 +45,8 @@ export class DuelRoom {
   private countdownTimer?: ReturnType<typeof setTimeout>;
   private starting = false;
   private inBattle = false;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private joinRetries = 0;
 
   constructor(
     readonly host: boolean,
@@ -49,10 +60,11 @@ export class DuelRoom {
   connect(): void {
     this.status('connecting');
     this.timer = setTimeout(() => this.fail(this.host ? 'Could not reach the room service. Try again.' :
-      'Could not reach the host. Check the code and try again.'), 18000);
+      'Could not reach the host. Check the code and try again.'), 25000);
     try {
       if (this.disposed) return;
-      const peer = this.host ? new Peer(PREFIX + this.code) : new Peer();
+      const peerOpts = { secure: true, config: RTC_CONFIG };
+      const peer = this.host ? new Peer(PREFIX + this.code, peerOpts) : new Peer(peerOpts);
       this.peer = peer;
       peer.on('open', () => {
         if (this.host) {
@@ -66,8 +78,24 @@ export class DuelRoom {
         if (!this.host || conn.label !== PREFIX || this.connection) { conn.close(); return; }
         this.attach(conn);
       });
+      peer.on('disconnected', () => {
+        if (this.disposed || this.connected || !this.host || peer.destroyed) return;
+        try { peer.reconnect(); } catch { /* handled by error/timeout if unrecoverable */ }
+      });
       peer.on('error', (err) => {
         if (this.connected && (err.type === 'network' || err.type === 'disconnected' || err.type === 'server-error')) return;
+        if (!this.host && !this.connected && err.type === 'peer-unavailable' && this.joinRetries < 2 && !this.disposed && !peer.destroyed) {
+          this.joinRetries++;
+          this.connection?.close();
+          this.connection = undefined;
+          clearTimeout(this.retryTimer);
+          this.retryTimer = setTimeout(() => {
+            if (!this.disposed && !this.connected && !peer.destroyed) {
+              this.attach(peer.connect(PREFIX + this.code, { reliable: true, serialization: 'json', label: PREFIX }));
+            }
+          }, 1400);
+          return;
+        }
         this.fail(err.type === 'peer-unavailable' ? 'Room not found. Check the code or ask the host for a new one.' :
           err.type === 'unavailable-id' ? 'That code is already in use. Host again for a new one.' :
           'Room connection failed. Try again. Both players need an internet connection.');
@@ -80,22 +108,35 @@ export class DuelRoom {
   private attach(conn: DataConnection): void {
     this.connection = conn;
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => expire(), 15000);
     const expire = () => {
       if (this.connected) this.fail(this.inBattle ? 'Opponent disconnected.' : 'Opponent disconnected before the battle.');
       else if (this.host) { clearTimeout(this.timer); this.connection = undefined; conn.close(); this.status('waiting'); }
-      else this.fail('Could not connect to the host. Check the code and try again.');
+      else this.fail('Could not connect to the host. Check the code or firewall and try again.');
     };
-    conn.on('open', () => conn.send(PREFIX));
+    this.timer = setTimeout(() => expire(), 25000);
+    const sendHello = () => { if (conn.open) conn.send(PREFIX); };
+    conn.on('open', sendHello);
+    if (conn.open) sendHello();
+    conn.peerConnection?.addEventListener('iceconnectionstatechange', () => {
+      if (this.connection !== conn || this.disposed) return;
+      const st = conn.peerConnection?.iceConnectionState;
+      if (st === 'failed') {
+        try { conn.peerConnection?.restartIce?.(); } catch { /* ignore */ }
+      }
+    });
     conn.on('data', (data) => {
       if (this.connection !== conn || this.disposed) return;
       if (!this.connected) {
-        if (data !== PREFIX) { expire(); return; }
+        if (data !== PREFIX) {
+          if (typeof data === 'string') expire();
+          return;
+        }
         clearTimeout(this.timer);
+        clearTimeout(this.retryTimer);
         this.connected = true;
         this.lastHeard = performance.now();
         this.heartbeat = setInterval(() => {
-          if (performance.now() - this.lastHeard > 12000) this.fail('Lost connection to your opponent.');
+          if (performance.now() - this.lastHeard > 15000) this.fail('Lost connection to your opponent.');
           else if (conn.open) conn.send('ping');
         }, 2000);
         this.status('connected');
@@ -192,7 +233,8 @@ export class DuelRoom {
 
   send(packet: number[], reliable = false): void {
     // Only drop superseded gameplay samples, never lobby transitions.
-    if (this.connected && this.connection?.open && (reliable || this.connection.dataChannel.bufferedAmount < 65536)) this.connection.send(packet);
+    const buffered = this.connection?.dataChannel?.bufferedAmount ?? 0;
+    if (this.connected && this.connection?.open && (reliable || buffered < 65536)) this.connection.send(packet);
   }
 
   close(): void {
@@ -200,6 +242,7 @@ export class DuelRoom {
     if (this.connected && this.connection?.open) this.connection.send('leave');
     this.disposed = true;
     clearTimeout(this.timer);
+    clearTimeout(this.retryTimer);
     clearInterval(this.heartbeat);
     clearTimeout(this.countdownTimer);
     this.connection?.close();

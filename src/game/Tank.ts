@@ -151,40 +151,54 @@ const IFV_BELTS: readonly [ShellSpec, ShellSpec] = [
   },
 ];
 
+const TOW_GUIDANCE = {
+  seekerConeDeg: 55,
+  lockTime: 0.4,
+  navGain: 4,
+  maxAccel: 75,
+  boostDelay: 0.12,
+  maxRange: 620,
+  decoyable: true,
+} as const;
+
 const HUMVEE_50CAL: readonly [ShellSpec, ShellSpec] = [
   {
-    id: 'humvee_127ap',
-    shortCode: '12.7 AP',
-    displayName: '12.7MM M2 AP',
-    muzzleSpeed: 890,
-    directDamage: 21,
-    splashDamage: 0,
-    splashRadius: 0,
-    penetrationDepth: 1.2,
-    penMm: 22,
-    moduleDamage: { slug: 0.44, spall: 0.14, spallCount: 2 },
-    spallCount: 3,
-    spallWeight: 0.3,
-    explosionScale: 0.18,
-    tracerColorRGB: [7.5, 6.8, 4.5],
-    dispersionRad: 0.014,
+    id: 'humvee_tow',
+    shortCode: 'TOW ATGM',
+    displayName: 'BGM-71 TOW-2 ATGM',
+    muzzleSpeed: 130,
+    directDamage: 560,
+    splashDamage: 160,
+    splashRadius: 5,
+    penetrationDepth: 3.4,
+    penMm: 780,
+    moduleDamage: { slug: 1.35, spall: 0.42, spallCount: 14 },
+    spallCount: 14,
+    spallWeight: 0.56,
+    explosionScale: 1.15,
+    tracerColorRGB: [4.8, 7.6, 9.5],
+    dispersionRad: 0.004,
+    rocket: { burnTime: 1.5, thrustAccel: 140 },
+    guidance: TOW_GUIDANCE,
+    trailScale: 0.65,
+    trailBright: 0.45,
   },
   {
-    id: 'humvee_127api',
-    shortCode: '12.7 API-T',
-    displayName: '12.7MM M2 API-T INCENDIARY',
-    muzzleSpeed: 890,
-    directDamage: 17,
-    splashDamage: 13,
-    splashRadius: 2.4,
-    penetrationDepth: 0.9,
-    penMm: 8,
-    moduleDamage: { slug: 0.20, spall: 0, spallCount: 0 },
-    spallCount: 4,
-    spallWeight: 0.28,
-    explosionScale: 0.3,
-    tracerColorRGB: [9.0, 4.2, 1.0],
-    dispersionRad: 0.016,
+    id: 'humvee_127ap',
+    shortCode: '12.7 M2',
+    displayName: '12.7MM M2 AP',
+    muzzleSpeed: 900,
+    directDamage: 26,
+    splashDamage: 0,
+    splashRadius: 0,
+    penetrationDepth: 1.35,
+    penMm: 28,
+    moduleDamage: { slug: 0.52, spall: 0.16, spallCount: 3 },
+    spallCount: 3,
+    spallWeight: 0.32,
+    explosionScale: 0.2,
+    tracerColorRGB: [7.5, 6.8, 4.5],
+    dispersionRad: 0.011,
   },
 ];
 
@@ -199,34 +213,37 @@ const ROCKET_GUIDANCE = {
 } as const;
 
 const SAM_GUIDANCE = {
-  seekerConeDeg: 60,
-  lockTime: 0.35,
-  navGain: 4,
-  maxAccel: 90,
-  boostDelay: 0.1,
-  maxRange: 700,
+  seekerConeDeg: 65,
+  lockTime: 0.32,
+  navGain: 4.5,
+  maxAccel: 125,
+  boostDelay: 0.08,
+  maxRange: 780,
   decoyable: true,
 } as const;
 
 const SAM_SHELLS: readonly [ShellSpec, ShellSpec] = [
   {
     id: 'sam',
-    shortCode: 'SAM',
-    displayName: 'SAM MISSILE',
-    muzzleSpeed: 90,
-    directDamage: 60,
-    splashDamage: 120,
-    splashRadius: 4,
-    penetrationDepth: 0.8,
-    penMm: 40,
-    moduleDamage: { slug: 0.35, spall: 0.12, spallCount: 4 },
-    spallCount: 8,
-    spallWeight: 0.4,
-    explosionScale: 0.7,
+    shortCode: '4× SAM',
+    displayName: 'SURFACE-TO-AIR MISSILE',
+    muzzleSpeed: 120,
+    directDamage: 240,
+    splashDamage: 195,
+    splashRadius: 8,
+    proximityRadius: 6,
+    penetrationDepth: 1.2,
+    penMm: 95,
+    moduleDamage: { slug: 1.0, spall: 0.34, spallCount: 10 },
+    spallCount: 10,
+    spallWeight: 0.45,
+    explosionScale: 1.0,
     tracerColorRGB: [9.0, 9.0, 9.5],
-    dispersionRad: 0.012,
-    rocket: { burnTime: 1.6, thrustAccel: 160 },
+    dispersionRad: 0.008,
+    rocket: { burnTime: 2.0, thrustAccel: 195 },
     guidance: SAM_GUIDANCE,
+    trailScale: 0.72,
+    trailBright: 0.65,
   },
   {
     id: 'fpv_drone',
@@ -242,6 +259,27 @@ const SAM_SHELLS: readonly [ShellSpec, ShellSpec] = [
     explosionScale: 0,
     tracerColorRGB: [9, 9, 9],
     dispersionRad: 0,
+  },
+];
+const AA_SHELLS: readonly [ShellSpec, ShellSpec] = [
+  SAM_SHELLS[0],
+  {
+    id: 'aa_35mm',
+    shortCode: '35MM VT',
+    displayName: 'TWIN 35MM HE-VT FLAK',
+    muzzleSpeed: 980,
+    directDamage: 42,
+    splashDamage: 38,
+    splashRadius: 5.5,
+    proximityRadius: 5.5,
+    penetrationDepth: 1.65,
+    penMm: 52,
+    moduleDamage: { slug: 0.65, spall: 0.22, spallCount: 5 },
+    spallCount: 6,
+    spallWeight: 0.34,
+    explosionScale: 0.42,
+    tracerColorRGB: [9.2, 6.2, 1.8],
+    dispersionRad: 0.008,
   },
 ];
 const DRONE_SLOTS: readonly [ShellSpec, ShellSpec] = [
@@ -295,12 +333,22 @@ export function playerDriveScale(cls: VehicleClass): number {
 }
 
 const LITTLE_BIRD_MISSILE: ShellSpec = {
-  ...SAM_SHELLS[0], id: 'littlebird_missile', shortCode: 'GUIDED', displayName: 'GUIDED MISSILE',
+  ...SAM_SHELLS[0],
+  id: 'littlebird_missile',
+  shortCode: '4× AGM',
+  displayName: 'GUIDED AGM MISSILE',
+  directDamage: 320,
+  splashDamage: 240,
+  splashRadius: 8.5,
+  proximityRadius: 0,
+  penMm: 340,
+  explosionScale: 1.25,
+  moduleDamage: { slug: 1.05, spall: 0.32, spallCount: 10 },
 };
 const APACHE_MISSILE: ShellSpec = {
   ...ROCKET_SHELLS[0], id: 'apache_missile', shortCode: '16× HE', displayName: 'HIGH-YIELD MISSILE',
-  directDamage: 760, splashDamage: 470, splashRadius: 16, penMm: 260, explosionScale: 2.1,
-  dispersionRad: 0.04, moduleDamage: { slug: 1.15, spall: 0.38, spallCount: 12 },
+  directDamage: 520, splashDamage: 320, splashRadius: 12, penMm: 200, explosionScale: 1.8,
+  dispersionRad: 0.055, moduleDamage: { slug: 0.85, spall: 0.26, spallCount: 9 },
 };
 
 export const TANK_STATS: Record<VehicleClass, TankStats> = {
@@ -333,6 +381,8 @@ export const TANK_STATS: Record<VehicleClass, TankStats> = {
     drive: 'tracked',
     hullHalfWidth: 1.45,
     hullHalfLength: 2.65,
+    flareCapacity: 4,
+    flareCooldown: 8,
   },
   heavy: {
     vehicleClass: 'heavy',
@@ -363,6 +413,8 @@ export const TANK_STATS: Record<VehicleClass, TankStats> = {
     drive: 'tracked',
     hullHalfWidth: 1.5,
     hullHalfLength: 2.7,
+    flareCapacity: 4,
+    flareCooldown: 9,
   },
   ifv: {
     vehicleClass: 'ifv',
@@ -393,37 +445,43 @@ export const TANK_STATS: Record<VehicleClass, TankStats> = {
     drive: 'tracked',
     hullHalfWidth: 1.55,
     hullHalfLength: 3.7,
+    flareCapacity: 6,
+    flareCooldown: 7,
   },
   humvee: {
     vehicleClass: 'humvee',
-    displayName: 'HUMVEE (M2 .50CAL)',
-    maxForwardSpeed: 25, // ~90 km/h gun truck
-    maxReverseSpeed: 8,
-    forwardAccel: 8,
-    reverseAccel: 6,
-    brakeDecel: 24,
-    hullTurnRate: 0.9,
-    turretTurnRate: 2.2,
-    gunElevateRate: 1.4,
+    displayName: 'HUMVEE (TOW + .50)',
+    maxForwardSpeed: 34, // ~122 km/h fast recon & ATGM hunter
+    maxReverseSpeed: 14,
+    forwardAccel: 17,
+    reverseAccel: 11,
+    brakeDecel: 28,
+    hullTurnRate: 1.35,
+    turretTurnRate: 2.5,
+    gunElevateRate: 1.6,
     gunMinPitch: -0.2,
-    gunMaxPitch: 0.6,
-    hasMainCannon: false,
-    cannonReloadTime: 0.09,
+    gunMaxPitch: 0.65,
+    hasMainCannon: true,
+    cannonReloadTime: 7.5,
+    salvoSize: 2,
+    salvoInterval: 0.5,
     shellMuzzleSpeed: HUMVEE_50CAL[0].muzzleSpeed,
     shellDirectDamage: HUMVEE_50CAL[0].directDamage,
     shellSplashDamage: HUMVEE_50CAL[0].splashDamage,
     shellSplashRadius: HUMVEE_50CAL[0].splashRadius,
     shells: HUMVEE_50CAL,
-    recoilImpulse: 0.02,
+    recoilImpulse: 0.025,
     hitRadius: 1.9,
     collisionRadius: 2.0,
     hasCoaxMG: true,
     infiniteMG: true,
-    mgFireInterval: 0.1,
+    mgFireInterval: 0.072,
     drive: 'wheeled',
     hullHalfWidth: 1.2,
     hullHalfLength: 2.6,
     wheelbase: 3.05,
+    flareCapacity: 6,
+    flareCooldown: 6,
   },
   rocket: {
     vehicleClass: 'rocket',
@@ -457,22 +515,24 @@ export const TANK_STATS: Record<VehicleClass, TankStats> = {
     hullHalfWidth: 1.15,
     hullHalfLength: 3.4,
     wheelbase: 4.4,
+    flareCapacity: 4,
+    flareCooldown: 9,
   },
   support: {
     vehicleClass: 'support',
     displayName: 'DRONE CARRIER',
-    maxForwardSpeed: 18.5, // ~67 km/h same truck as the launcher
-    maxReverseSpeed: 5.5,
-    forwardAccel: 6.2,
-    reverseAccel: 4,
-    brakeDecel: 20,
-    hullTurnRate: 0.7,
-    turretTurnRate: 0.7,
+    maxForwardSpeed: 20.5, // ~74 km/h agile drone carrier
+    maxReverseSpeed: 7.0,
+    forwardAccel: 8.5,
+    reverseAccel: 5.5,
+    brakeDecel: 22,
+    hullTurnRate: 0.85,
+    turretTurnRate: 0.85,
     gunElevateRate: 0.35,
     gunMinPitch: 0,
     gunMaxPitch: 1.0,
     hasMainCannon: false,
-    cannonReloadTime: 9,
+    cannonReloadTime: 5,
     shellMuzzleSpeed: 0,
     shellDirectDamage: 0,
     shellSplashDamage: 0,
@@ -488,37 +548,76 @@ export const TANK_STATS: Record<VehicleClass, TankStats> = {
     hullHalfWidth: 1.15,
     hullHalfLength: 3.4,
     wheelbase: 4.4,
+    flareCapacity: 6,
+    flareCooldown: 7,
+  },
+  aa: {
+    vehicleClass: 'aa',
+    displayName: 'MOBILE AA (SPAAG)',
+    maxForwardSpeed: 21.5, // ~77 km/h 6x6 radar SPAAG/SAM
+    maxReverseSpeed: 8.5,
+    forwardAccel: 9.5,
+    reverseAccel: 6.5,
+    brakeDecel: 24,
+    hullTurnRate: 0.95,
+    turretTurnRate: 2.4,
+    gunElevateRate: 1.9,
+    gunMinPitch: -0.12,
+    gunMaxPitch: 1.42,
+    hasMainCannon: true,
+    cannonReloadTime: 10,
+    salvoSize: 4,
+    salvoInterval: 0.4,
+    shellMuzzleSpeed: AA_SHELLS[1].muzzleSpeed,
+    shellDirectDamage: AA_SHELLS[0].directDamage,
+    shellSplashDamage: AA_SHELLS[0].splashDamage,
+    shellSplashRadius: AA_SHELLS[0].splashRadius,
+    shells: AA_SHELLS,
+    recoilImpulse: 0.03,
+    hitRadius: 2.6,
+    collisionRadius: 2.5,
+    hasCoaxMG: true,
+    infiniteMG: false,
+    mgFireInterval: 0.072,
+    drive: 'wheeled',
+    hullHalfWidth: 1.2,
+    hullHalfLength: 3.25,
+    wheelbase: 4.2,
+    flareCapacity: 6,
+    flareCooldown: 7,
   },
   littlebird: {
     vehicleClass: 'littlebird',
     displayName: 'LITTLE BIRD',
-    maxForwardSpeed: 45, maxReverseSpeed: 22,
-    forwardAccel: 12, reverseAccel: 9, brakeDecel: 12,
-    hullTurnRate: 3.5, turretTurnRate: 5, gunElevateRate: 4.8,
-    gunMinPitch: -0.85, gunMaxPitch: 0.68,
+    maxForwardSpeed: 52, maxReverseSpeed: 24,
+    forwardAccel: 15, reverseAccel: 11, brakeDecel: 14,
+    hullTurnRate: 3.5, turretTurnRate: 5.5, gunElevateRate: 5.0,
+    gunMinPitch: -0.88, gunMaxPitch: 0.68,
     hasMainCannon: true, hasCoaxMG: true, infiniteMG: false,
-    cannonReloadTime: 3.5, mgFireInterval: 0.085, recoilImpulse: 0.02,
-    salvoSize: 2, salvoInterval: 0.65,
+    cannonReloadTime: 4.5, mgFireInterval: 0.055, recoilImpulse: 0.018,
+    salvoSize: 4, salvoInterval: 0.35,
     shellMuzzleSpeed: LITTLE_BIRD_MISSILE.muzzleSpeed,
     shellDirectDamage: LITTLE_BIRD_MISSILE.directDamage,
     shellSplashDamage: LITTLE_BIRD_MISSILE.splashDamage,
     shellSplashRadius: LITTLE_BIRD_MISSILE.splashRadius,
     shells: [LITTLE_BIRD_MISSILE, {
-      ...HUMVEE_50CAL[0], id: 'littlebird_mg', shortCode: 'MG', displayName: 'MACHINE GUN',
-      directDamage: 10, muzzleSpeed: 720, penMm: 14, moduleDamage: { slug: 0.17, spall: 0.05, spallCount: 2 },
+      ...HUMVEE_50CAL[1], id: 'littlebird_mg', shortCode: 'MINIGUN', displayName: 'TWIN MINIGUN',
+      directDamage: 24, muzzleSpeed: 820, penMm: 32, moduleDamage: { slug: 0.42, spall: 0.12, spallCount: 3 },
+      dispersionRad: 0.01,
     }],
     hitRadius: 1.31, collisionRadius: 1.18,
     drive: 'air', hullHalfWidth: 0.94, hullHalfLength: 1.5,
+    flareCapacity: 8, flareCooldown: 6,
   },
   apache: {
     vehicleClass: 'apache',
     displayName: 'APACHE',
-    maxForwardSpeed: 38, maxReverseSpeed: 18,
-    forwardAccel: 9, reverseAccel: 7, brakeDecel: 10,
-    hullTurnRate: 2.25, turretTurnRate: 4.6, gunElevateRate: 4.2,
+    maxForwardSpeed: 34, maxReverseSpeed: 16,
+    forwardAccel: 8.2, reverseAccel: 6.5, brakeDecel: 9.5,
+    hullTurnRate: 2.0, turretTurnRate: 4.2, gunElevateRate: 3.8,
     gunMinPitch: -1.04, gunMaxPitch: 0.54,
     hasMainCannon: true, hasCoaxMG: true, infiniteMG: false,
-    cannonReloadTime: 9, mgFireInterval: 0.066, recoilImpulse: 0.036,
+    cannonReloadTime: 13, mgFireInterval: 0.082, recoilImpulse: 0.036,
     salvoSize: 16, salvoInterval: 0,
     shellMuzzleSpeed: APACHE_MISSILE.muzzleSpeed,
     shellDirectDamage: APACHE_MISSILE.directDamage,
@@ -526,11 +625,12 @@ export const TANK_STATS: Record<VehicleClass, TankStats> = {
     shellSplashRadius: APACHE_MISSILE.splashRadius,
     shells: [APACHE_MISSILE, {
       ...IFV_BELTS[0], id: 'apache_gatling', shortCode: 'GATLING', displayName: 'HEAVY GATLING',
-      muzzleSpeed: 660, directDamage: 72, penMm: 112,
-      moduleDamage: { slug: 1.12, spall: 0.30, spallCount: 5 }, tracerColorRGB: [9, 5.5, 2],
+      muzzleSpeed: 640, directDamage: 54, penMm: 88,
+      moduleDamage: { slug: 0.90, spall: 0.24, spallCount: 4 }, tracerColorRGB: [9, 5.5, 2],
     }],
     hitRadius: 2.25, collisionRadius: 2.1,
     drive: 'air', hullHalfWidth: 1.1, hullHalfLength: 2.5,
+    flareCapacity: 10, flareCooldown: 6,
   },
 };
 
@@ -667,6 +767,15 @@ export class Tank implements TankEntity {
   public readonly hullTilt = { x: 0, y: 0, z: 0 };
   public rotorAngle = 0;
   public flightThrottle = 0;
+  private hasLiftedOff = false;
+
+  public flaresLeft = 0;
+  public flareCooldown = 0;
+  private flareRechargeTimer = 0;
+  public flareImmuneTimer = 0;
+  private _replicaMode = false;
+  private readonly _repVisualPos = new Vec3();
+  private _repVisualInit = false;
 
   public hitCounter = 0;
   /** QA: last takeDamage internals (entry face, pen, modules hit). */
@@ -807,12 +916,12 @@ export class Tank implements TankEntity {
       this.hullYaw, this.hullTilt.x, this.hullTilt.y, this.hullTilt.z, this.turretRelYaw, this.gunPitch, this.speed,
       Number(this.alive), this.respawnTimer, this.cannonCooldown, this.mgHeat, Number(this.mgOverheated),
       this.selectedShellIndex, this._rocketsLeft, this.flightThrottle, this.fireT,
-      this.seekerProgress, Number(this.seekerLocked),
+      this.seekerProgress, Number(this.seekerLocked), this.flaresLeft, this.flareCooldown,
       ...ALL_MODULE_IDS.map((id) => this.modules.get(id)?.integrity ?? 1),
     ];
   }
 
-  public static get duelSnapshotLength(): number { return 24 + ALL_MODULE_IDS.length; }
+  public static get duelSnapshotLength(): number { return 26 + ALL_MODULE_IDS.length; }
 
   public applyDuelSnapshot(s: readonly number[], opponent: Tank): void {
     const wasAlive = this.alive;
@@ -833,19 +942,29 @@ export class Tank implements TankEntity {
     this.fireT = clamp(s[21], 0, 90);
     this.seekerProgress = clamp(s[22], 0, 1);
     this.seekerLocked = s[23] === 1;
+    this.flaresLeft = clamp(Math.round(s[24]), 0, this.stats.flareCapacity ?? 12);
+    this.flareCooldown = clamp(s[25], 0, 30);
     this.seekerTarget = this.seekerProgress > 0 ? opponent : null;
     ALL_MODULE_IDS.forEach((id, i) => {
       const rt = this.modules.get(id);
-      if (rt) rt.integrity = clamp(s[24 + i], 0, rt.maxIntegrity);
+      if (rt) rt.integrity = clamp(s[26 + i], 0, rt.maxIntegrity);
     });
     this._recountCrew();
-    this.root.setLocalPosition(this.position);
+    if (!this._repVisualInit || this._repVisualPos.distanceSq(this.position) > 36 || !wasAlive) {
+      this._repVisualPos.copy(this.position);
+      this._repVisualInit = true;
+    }
+    this.root.setLocalPosition(this._repVisualPos);
     setLocalEulerRad(this.root, 0, this.hullYaw, 0);
     setLocalEulerRad(this.rig.hullTiltGroup, s[7], s[8], s[9], 'YXZ');
     setLocalEulerRad(this.rig.turretPivot, 0, this.turretRelYaw, 0);
     setLocalEulerRad(this.rig.gunPivot, -this.gunPitch, 0, 0);
     this.rig.rocketMeshes.forEach((mesh, i) => setVisible(mesh, i >= this.rig.rocketMeshes.length - this._rocketsLeft));
-    if (wasAlive && s[13] === 0) this.debugKill(false);
+    if (wasAlive && s[13] === 0) {
+      this._replicaMode = true;
+      this.debugKill(false);
+      this._replicaMode = false;
+    }
     this.alive = s[13] === 1;
     this.respawnTimer = clamp(s[14], 0, 60);
     setVisible(this.root, this.alive);
@@ -853,7 +972,24 @@ export class Tank implements TankEntity {
 
   public animateDuelReplica(dt: number): void {
     if (!this.alive) return;
-    this.rig.spinRotors?.(dt * (0.42 + this.flightThrottle * 0.7));
+    if (this._repVisualInit) {
+      this._repVisualPos.addScaled(this.velocity, Math.min(dt, 0.05));
+      const blend = 1 - Math.exp(-18 * Math.min(dt, 0.05));
+      this._repVisualPos.lerp(this._repVisualPos, this.position, blend);
+      this.root.setLocalPosition(this._repVisualPos);
+    }
+    if (this.stats.drive === 'air') {
+      this.rig.spinRotors?.(dt * (0.42 + this.flightThrottle * 0.7));
+    } else {
+      this.rig.spinRotors?.(dt);
+      if (this.rig.wheels.length > 0 && Math.abs(this.speed) > 0.05) {
+        this.wheelDistAccum += this.speed * dt;
+        for (const w of this.rig.wheels) {
+          setLocalEulerRad(w.node, this.wheelDistAccum / w.radius, 0, 0);
+        }
+        for (const track of this.rig.tracks ?? []) track.advance(this.speed * dt);
+      }
+    }
     this.rig.articulate?.(this.gunPitch);
   }
 
@@ -906,6 +1042,8 @@ export class Tank implements TankEntity {
       onTrackDust?: (pos: Vec3, intensity01: number) => void;
       onWaterWake?: (pos: Vec3, intensity01: number, sprayX: number, sprayZ: number, bow: boolean) => void;
       onWreckSmoke?: (pos: Vec3) => void;
+      onDeployFlare?: (tank: Tank) => void;
+      onCrashExplosion?: (pos: Vec3) => void;
     },
     seekerExtras?: readonly TankEntity[]
   ): void {
@@ -942,11 +1080,12 @@ export class Tank implements TankEntity {
     }
 
     // Handle shell/ammo belt switch ([1] / [2] / [Q])
+    const dualWeapon = Boolean(this.stats.hasMainCannon && this.stats.salvoSize && this.stats.hasCoaxMG);
     if (intent?.selectShell === 0 || intent?.selectShell === 1) {
       if (this.selectedShellIndex !== intent.selectShell) {
         this.selectedShellIndex = intent.selectShell;
-        // Helicopter slots select separate weapons and do not touch each other's timers.
-        if (this.stats.hasMainCannon && this.stats.drive !== 'air') {
+        // Dual-weapon slots (helicopters, AA, Humvee) select separate weapons and do not touch each other's timers.
+        if (this.stats.hasMainCannon && !dualWeapon) {
           this.cannonCooldown = Math.max(this.cannonCooldown, this.isHuman ? 0.225 : 0.45);
         }
       }
@@ -955,6 +1094,36 @@ export class Tank implements TankEntity {
     this.cannonCooldown = Math.max(0, this.cannonCooldown - safeDt);
     this.mgCooldown = Math.max(0, this.mgCooldown - safeDt);
     this.spawnProtect = Math.max(0, this.spawnProtect - safeDt);
+    this.flareCooldown = Math.max(0, this.flareCooldown - safeDt);
+    this.flareImmuneTimer = Math.max(0, this.flareImmuneTimer - safeDt);
+    const flareCap = this.stats.flareCapacity ?? 0;
+    if (flareCap > 0 && this.flaresLeft < flareCap) {
+      this.flareRechargeTimer += safeDt;
+      if (this.flareRechargeTimer >= 14) {
+        this.flareRechargeTimer = 0;
+        this.flaresLeft++;
+      }
+    } else {
+      this.flareRechargeTimer = 0;
+    }
+
+    if (intent?.selfDestruct) {
+      this.selfDestruct(callbacks?.onCrashExplosion);
+      return;
+    }
+
+    if (intent?.deployFlare && this.flaresLeft > 0 && this.flareCooldown <= 0) {
+      this.flaresLeft--;
+      this.flareCooldown = this.stats.flareCooldown ?? 7;
+      this.flareImmuneTimer = 2.5;
+      for (let i = 0; i < allTanks.length; i++) {
+        const other = allTanks[i];
+        if (other.team !== this.team && other.seekerLock?.target === this) {
+          other.dropSeekerLock();
+        }
+      }
+      callbacks?.onDeployFlare?.(this);
+    }
 
     this._clock += safeDt;
 
@@ -1072,11 +1241,11 @@ export class Tank implements TankEntity {
     const primaryOut = primarySt === 'destroyed';
     const gunnerDisabled = gunnerOut;
     const airborne = this.stats.drive === 'air';
-    const mgIsPrimary = !this.stats.hasMainCannon || (airborne && this.selectedShellIndex === 1);
+    const mgIsPrimary = !this.stats.hasMainCannon || (dualWeapon && this.selectedShellIndex === 1);
     const rawMGTrigger = Boolean(intent?.fireMG || (mgIsPrimary && intent?.fireCannon));
     // Classes without a separate main cannon lose their only weapon when 'gun' dies;
     // MBTs/heavy keep the coax MG when the main gun is knocked out.
-    const mgWeaponOut = (!this.stats.hasMainCannon || airborne) && gunSt === 'destroyed';
+    const mgWeaponOut = (!this.stats.hasMainCannon || dualWeapon) && gunSt === 'destroyed';
     const wantsMG = Boolean(
       rawMGTrigger && this.stats.hasCoaxMG && !this.mgOverheated && !gunnerDisabled && !mgWeaponOut
     );
@@ -1103,8 +1272,10 @@ export class Tank implements TankEntity {
     }
 
     if (airborne) {
-      this.stepFlight(safeDt, intent, world, mobilityMult, driverOut, mst('engine') === 'destroyed');
+      this.stepFlight(safeDt, intent, world, mobilityMult, driverOut, mst('engine') === 'destroyed', callbacks?.onCrashExplosion);
+      if (!this.alive) return;
     } else {
+    this.rig.spinRotors?.(safeDt);
     // Water adds drag gradually, so momentum carries the vehicle across the bank.
     const waterDepth = world.getWaterDepthAt?.(this.position.x, this.position.z) ?? 0;
     const fordT = clamp(waterDepth / 1.1, 0, 1);
@@ -1348,12 +1519,20 @@ export class Tank implements TankEntity {
         this,
         _tmpVecA,
         _tmpVecB,
-        airborne ? this.stats.shells[1] : mgIsPrimary ? this.activeShell : undefined
+        dualWeapon ? this.stats.shells[1] : mgIsPrimary ? this.activeShell : undefined
       );
     }
   }
 
-  private stepFlight(dt: number, intent: TankIntent | null, world: TerrainQuery, mobility: number, pilotOut: boolean, engineOut: boolean): void {
+  private stepFlight(
+    dt: number,
+    intent: TankIntent | null,
+    world: TerrainQuery,
+    mobility: number,
+    pilotOut: boolean,
+    engineOut: boolean,
+    onCrashExplosion?: (pos: Vec3) => void
+  ): void {
     if (!pilotOut && intent?.collectiveAdjust) {
       this.flightThrottle = clamp(this.flightThrottle + intent.collectiveAdjust * dt * 0.9, 0, 1);
     }
@@ -1367,8 +1546,10 @@ export class Tank implements TankEntity {
       this.hullYaw = wrapAnglePi(this.hullYaw + clamp(movement, -maxStep, maxStep));
     }
     const p = this.position;
-    const ground = world.getHeightAt(p.x, p.z) + (world.getWaterDepthAt?.(p.x, p.z) ?? 0);
+    const waterDepth = world.getWaterDepthAt?.(p.x, p.z) ?? 0;
+    const ground = world.getHeightAt(p.x, p.z) + waterDepth;
     const grounded = p.y <= ground + 0.025;
+    if (p.y > ground + 2.2) this.hasLiftedOff = true;
     const sin = Math.sin(this.hullYaw), cos = Math.cos(this.hullYaw);
     const v = this.velocity;
     const forwardSpeed = v.x * sin + v.z * cos;
@@ -1405,6 +1586,12 @@ export class Tank implements TankEntity {
       const hit = world.raycastWorld(center, _tmpVecB.copy(v).normalize(), distance + 0.75);
       if (hit?.hitKind === 'obstacle') {
         const inward = v.dot(hit.normal);
+        if (this.hasLiftedOff && !hit.obstacle?.lightCover && -inward > 9.5) {
+          this._dkHitPoint.copy(hit.point);
+          onCrashExplosion?.(this._dkHitPoint);
+          this.killTank(true, 'OBSTACLE IMPACT');
+          return;
+        }
         if (inward < 0) v.addScaled(hit.normal, -inward).mulScalar(0.72);
       }
     }
@@ -1412,9 +1599,17 @@ export class Tank implements TankEntity {
     const limit = world.worldHalfSize - 8;
     if (Math.abs(p.x) > limit) { p.x = Math.sign(p.x) * limit; v.x = 0; }
     if (Math.abs(p.z) > limit) { p.z = Math.sign(p.z) * limit; v.z = 0; }
-    const floor = world.getHeightAt(p.x, p.z) + (world.getWaterDepthAt?.(p.x, p.z) ?? 0);
-    if (p.y <= floor) {
+    const nextWater = world.getWaterDepthAt?.(p.x, p.z) ?? 0;
+    const floor = world.getHeightAt(p.x, p.z) + nextWater;
+    if (p.y <= floor + 0.05) {
       p.y = floor;
+      const rotorGroundStrike = this.flightThrottle > 0.15 && rotor.y < 0.25;
+      if (this.hasLiftedOff || rotorGroundStrike || nextWater > 0.25) {
+        this._dkHitPoint.set(p.x, p.y + 0.8, p.z);
+        onCrashExplosion?.(this._dkHitPoint);
+        this.killTank(true, nextWater > 0.25 ? 'CRASHED INTO WATER' : rotorGroundStrike ? 'ROTOR STRIKE' : 'GROUND IMPACT');
+        return;
+      }
       if (v.y < -5.5) this._damageModule('engine', Math.min(1, (-v.y - 5.5) * 0.067));
       v.y = Math.max(0, v.y);
     }
@@ -1692,10 +1887,10 @@ export class Tank implements TankEntity {
 
   /** Cheap per-frame cone/range/alive test for the current seeker target. */
   private _seekerInCone(t: TankEntity, g: NonNullable<ShellSpec['guidance']>, coneCos: number): boolean {
-    if (!t.alive || t.team === this.team) return false;
+    if (!t.alive || t.team === this.team || (t as Tank).flareImmuneTimer > 0) return false;
     _seekTo.set(t.position.x, t.position.y + 1.5, t.position.z).sub(_seekOrigin);
     const dist = _seekTo.length();
-    if (dist < 60 || dist > g.maxRange) return false;
+    if (dist < 45 || dist > g.maxRange) return false;
     _seekTo.mulScalar(1 / dist);
     return _seekTo.dot(_seekDir) >= coneCos;
   }
@@ -1721,10 +1916,10 @@ export class Tank implements TankEntity {
     let secondDot = coneCos;
     for (let i = 0; i < allTanks.length; i++) {
       const t = allTanks[i];
-      if (t === this || !t.alive || t.team === this.team) continue;
+      if (t === this || !t.alive || t.team === this.team || (t as Tank).flareImmuneTimer > 0) continue;
       _seekTo.set(t.position.x, t.position.y + 1.5, t.position.z).sub(_seekOrigin);
       const dist = _seekTo.length();
-      if (dist < 60 || dist > g.maxRange) continue;
+      if (dist < 45 || dist > g.maxRange) continue;
       const dot = _seekTo.dot(_seekDir) / dist;
       if (dot > bestDot) {
         second = best;
@@ -2495,7 +2690,7 @@ export class Tank implements TankEntity {
         catastrophic,
       });
     }
-    if (!this._inTakeDamage) {
+    if (!this._inTakeDamage && !this._replicaMode) {
       this.onKillEvent?.({
         victim: this,
         attacker: killer,
@@ -2507,6 +2702,17 @@ export class Tank implements TankEntity {
       });
     }
     setVisible(this.root, false);
+  }
+
+  public selfDestruct(onExplode?: (pos: Vec3) => void): void {
+    if (!this.alive) return;
+    this._dkHitPoint.set(this.position.x, this.position.y + 1.2, this.position.z);
+    this._dkHasDir = false;
+    this._dkWeapon = 'cannon';
+    this._dkDamage = 9999;
+    onExplode?.(this._dkHitPoint);
+    this.killTank(true, 'SELF-DESTRUCT');
+    this.respawnTimer = 2.2;
   }
 
   public respawnAt(pos: Vec3, yaw: number): void {
@@ -2557,6 +2763,12 @@ export class Tank implements TankEntity {
     this.hullTilt.x = this.hullTilt.y = this.hullTilt.z = 0;
     this.rotorAngle = 0;
     this.flightThrottle = 0;
+    this.hasLiftedOff = false;
+    this.flaresLeft = this.stats.flareCapacity ?? 0;
+    this.flareCooldown = 0;
+    this.flareRechargeTimer = 0;
+    this.flareImmuneTimer = 0;
+    this._repVisualInit = false;
     this.dustAccum = 0;
     this.wheelSpin.clear();
     setLocalEulerRad(this.rig.hullTiltGroup, 0, 0, 0, 'YXZ');

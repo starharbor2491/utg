@@ -10,11 +10,19 @@ import { plane } from './engine/geometry';
 import { enableInstanceColor, InstancedMesh } from './engine/instancing';
 import { addShaderHooks, unlit } from './engine/materials';
 import { composeMat, Mat4, Quat, quatFromAxisAngle, quatFromUnitVectors, srgb, Vec3 } from './engine/math';
+import type { Team } from './types';
+
+export interface FlareDecoyPoint { x: number; y: number; z: number; team: Team }
 
 const SMOKE_CAPACITY = 384, FLASH_CAPACITY = 128, SPARK_CAPACITY = 192;
-const RING_CAPACITY = 32, SCORCH_CAPACITY = 32, FIRE_CAPACITY = 320;
+const RING_CAPACITY = 32, SCORCH_CAPACITY = 32, FIRE_CAPACITY = 320, FLARE_CAPACITY = 48;
 const POINT_LIGHT_POOL_SIZE = 1, COOKOFF_POOL_SIZE = 6, SHAKE_QUEUE_SIZE = 12;
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
+
+interface FlareSlot {
+  active: boolean; age: number; maxAge: number; team: Team;
+  x: number; y: number; z: number; vx: number; vy: number; vz: number; emitAccum: number;
+}
 
 interface Smoke {
   active: boolean; age: number; maxAge: number;
@@ -123,6 +131,10 @@ export class EffectsManager {
   private readonly lightPool: PooledLight[] = [];
   private readonly cookoffSites: CookoffSite[] = [];
   private cookoffCursor = 0;
+  private readonly flarePool: FlareSlot[] = [];
+  private flareCursor = 0;
+  private readonly _flareDecoys: FlareDecoyPoint[] = [];
+  private readonly _flareDecoyObjs: FlareDecoyPoint[] = [];
   private readonly shakeQueue: ShakeImpulse[] = [];
   private shakeCount = 0;
   private readonly _mat = new Mat4();
@@ -183,6 +195,7 @@ export class EffectsManager {
       this.lightPool.push({ light, active: false, age: 0, maxAge: 0.12, peakIntensity: 0 });
     }
     for (let i = 0; i < COOKOFF_POOL_SIZE; i++) this.cookoffSites.push({ active: false, x: 0, y: 0, z: 0, age: 0, duration: 2.5, emitAccum: 0 });
+    for (let i = 0; i < FLARE_CAPACITY; i++) this.flarePool.push({ active: false, age: 0, maxAge: 4.5, team: 'blue', x: 0, y: -1000, z: 0, vx: 0, vy: 0, vz: 0, emitAccum: 0 });
     for (let i = 0; i < SHAKE_QUEUE_SIZE; i++) this.shakeQueue.push({ x: 0, y: 0, z: 0, strength: 0 });
   }
 
@@ -482,6 +495,51 @@ export class EffectsManager {
     this.fireMesh.update(); this.smokeMesh.update(); this.sparkMesh.update(); this.flashMesh.update();
   }
 
+  public spawnFlareBurst(pos: Vec3, vel: Vec3, hullYaw: number, team: Team, airborne: boolean): void {
+    const sinH = Math.sin(hullYaw), cosH = Math.cos(hullYaw);
+    const rx = -cosH, rz = sinH;
+    const count = airborne ? 6 : 4;
+    for (let i = 0; i < count; i++) {
+      const slot = this.flarePool[this.flareCursor];
+      this.flareCursor = (this.flareCursor + 1) % FLARE_CAPACITY;
+      const side = i % 2 === 0 ? -1 : 1;
+      const spread = 12 + (i >> 1) * 4.5 + rand(-1.5, 2.0);
+      const back = airborne ? rand(4, 9) : rand(-2, 4);
+      const up = airborne ? rand(-1.5, 3.5) : rand(8.5, 13.5);
+      slot.active = true;
+      slot.age = 0;
+      slot.maxAge = rand(4.2, 5.2);
+      slot.team = team;
+      slot.x = pos.x + rx * side * 1.1;
+      slot.y = pos.y + (airborne ? 0.9 : 2.1);
+      slot.z = pos.z + rz * side * 1.1;
+      slot.vx = vel.x * 0.5 + rx * side * spread - sinH * back + rand(-1.5, 1.5);
+      slot.vy = vel.y * 0.35 + up;
+      slot.vz = vel.z * 0.5 + rz * side * spread - cosH * back + rand(-1.5, 1.5);
+      slot.emitAccum = 0;
+      const f = this.flash();
+      Object.assign(f, {
+        age: 0, maxAge: 0.16, px: slot.x, py: slot.y, pz: slot.z,
+        vx: slot.vx * 0.25, vy: slot.vy * 0.25, vz: slot.vz * 0.25,
+        startScaleX: 1.4, startScaleY: 1.4, endScaleX: 2.6, endScaleY: 2.6,
+        rot: Math.random() * 6.28, rotSpeed: 0, r: 9.5, g: 7.2, b: 3.6,
+      });
+    }
+  }
+
+  public getFlareDecoys(): readonly FlareDecoyPoint[] {
+    let out = 0;
+    for (let i = 0; i < FLARE_CAPACITY; i++) {
+      const f = this.flarePool[i];
+      if (!f.active) continue;
+      const obj = this._flareDecoyObjs[out] ?? (this._flareDecoyObjs[out] = { x: 0, y: 0, z: 0, team: 'blue' });
+      obj.x = f.x; obj.y = f.y; obj.z = f.z; obj.team = f.team;
+      this._flareDecoys[out++] = obj;
+    }
+    this._flareDecoys.length = out;
+    return this._flareDecoys;
+  }
+
   public spawnWreckSmoke(pos: Vec3): void {
     if (!this.wreckFxVisible) return;
     const p = this.smoke();
@@ -526,6 +584,46 @@ export class EffectsManager {
         site.emitAccum -= 0.13;
         this._v1.set(site.x, site.y, site.z);
         if (this.wreckFxVisible) this.spawnWreckSmoke(this._v1);
+      }
+    }
+
+    for (let i = 0; i < FLARE_CAPACITY; i++) {
+      const fl = this.flarePool[i];
+      if (!fl.active) continue;
+      fl.age += step;
+      if (fl.age >= fl.maxAge) { fl.active = false; continue; }
+      const damp = Math.exp(-1.15 * step);
+      fl.vx *= damp;
+      fl.vy = fl.vy * damp - 5.8 * step;
+      fl.vz *= damp;
+      fl.x += fl.vx * step;
+      fl.y += fl.vy * step;
+      fl.z += fl.vz * step;
+      if (this.groundProbe) {
+        const floorY = this.groundProbe(fl.x, fl.z) + 0.18;
+        if (fl.y < floorY) { fl.y = floorY; fl.vy = Math.abs(fl.vy) * 0.2; fl.vx *= 0.6; fl.vz *= 0.6; }
+      }
+      fl.emitAccum += step;
+      if (fl.emitAccum >= 0.055) {
+        fl.emitAccum = 0;
+        const f = this.flash();
+        const burnFade = Math.max(0.25, 1 - fl.age / fl.maxAge);
+        Object.assign(f, {
+          age: 0, maxAge: 0.09, px: fl.x, py: fl.y, pz: fl.z,
+          vx: fl.vx * 0.15, vy: fl.vy * 0.15, vz: fl.vz * 0.15,
+          startScaleX: 1.55 * burnFade, startScaleY: 1.55 * burnFade,
+          endScaleX: 0.75 * burnFade, endScaleY: 0.75 * burnFade,
+          rot: Math.random() * 6.28, rotSpeed: 0, r: 9.8, g: 7.4, b: 3.4,
+        });
+        const p = this.smoke();
+        Object.assign(p, {
+          age: 0, maxAge: rand(0.95, 1.55), px: fl.x, py: fl.y, pz: fl.z,
+          vx: rand(-0.4, 0.4), vy: rand(0.3, 1.0), vz: rand(-0.4, 0.4),
+          drag: 1.4, buoyancy: 0.5, startScale: 0.38, endScale: 2.1,
+          rot: Math.random() * 6.28, rotSpeed: rand(-1.2, 1.2),
+          r0: 0.96, g0: 0.94, b0: 0.88, rMid: 0.78, gMid: 0.77, bMid: 0.74, midFrac: 0.35,
+          r1: 0.60, g1: 0.60, b1: 0.58, peakAlpha: 0.46, fadeInFrac: 0.08,
+        });
       }
     }
 

@@ -14,7 +14,9 @@ import type { Vec3 } from './engine/math';
 
 export type Team = 'blue' | 'red';
 
-export type VehicleClass = 'normal' | 'heavy' | 'ifv' | 'humvee' | 'rocket' | 'support' | 'littlebird' | 'apache';
+export type VehicleClass = 'normal' | 'heavy' | 'ifv' | 'humvee' | 'rocket' | 'support' | 'aa' | 'littlebird' | 'apache';
+
+export type GameModeSize = '2v2' | '3v3' | '6v6';
 
 export type DriveType = 'tracked' | 'wheeled' | 'air';
 
@@ -135,6 +137,8 @@ export interface ShellSpec {
    *  the shared smoke emitter, 0..1 brighten toward white). */
   trailScale?: number;
   trailBright?: number;
+  /** Proximity airburst radius (m) against enemy aircraft & drones. */
+  proximityRadius?: number;
 }
 
 export interface TankStats {
@@ -172,6 +176,9 @@ export interface TankStats {
   /** Rocket pod: rounds per salvo + seconds between launches (0 fires together). */
   salvoSize?: number;
   salvoInterval?: number;
+  /** Countermeasure flare charges & cooldown (seconds). */
+  flareCapacity?: number;
+  flareCooldown?: number;
 }
 
 export interface TankIntent {
@@ -201,6 +208,10 @@ export interface TankIntent {
   flightPitchDelta?: number;
   flightRollDelta?: number;
   collectiveAdjust?: number;
+  /** Edge-triggered flare countermeasure deployment ([E]). */
+  deployFlare?: boolean;
+  /** Edge-triggered self-destruct request. */
+  selfDestruct?: boolean;
 }
 
 export type { ModuleId, ModuleHealthState, CrewRole, ModulePart } from './DamageModel';
@@ -302,6 +313,9 @@ export interface TankEntity {
     readonly progress: number;
     readonly locked: boolean;
   };
+  flaresLeft: number;
+  flareCooldown: number;
+  dropSeekerLock?(): void;
 
   getMuzzleWorld(outPos: Vec3, outDir: Vec3): void;
   getCoaxWorld(outPos: Vec3, outDir: Vec3): void;
@@ -427,6 +441,14 @@ export interface HUDTelemetry {
   rocketsLeft: number;
   /** Rocket pod capacity (undefined for non-rocket classes) */
   salvoSize?: number;
+  /** Countermeasure flares remaining & cooldown */
+  flaresLeft?: number;
+  flaresMax?: number;
+  flareCooldownSec?: number;
+  /** True when an enemy guided missile is actively homing on the player */
+  missileWarning?: boolean;
+  /** 0..1 hold-to-self-destruct progress */
+  selfDestructProgress?: number;
   score: { blue: number; red: number };
   playerTeam: Team;
   fps: number;

@@ -26,7 +26,9 @@ try {
   assert.ok(wreck.drop.ok && wreck.edge.ok, 'wreck settles on flat ground and over an edge');
   await page.getByRole('button', { name: 'Little Bird Air' }).click();
   await page.getByRole('heading', { name: 'Little Bird' }).waitFor();
-  assert.equal(await page.evaluate(() => window.__tankQA.getMatchState().tanks.filter((t) => t.cls === 'littlebird').length), 1);
+  assert.ok(await page.evaluate(() => window.__tankQA.getMatchState().tanks.filter((t) => t.cls === 'littlebird').length) >= 2, 'bots also field Little Birds');
+  assert.ok(await page.evaluate(() => window.__tankQA.getMatchState().tanks.some((t) => t.cls === 'aa')), 'bots field Anti-Air');
+  assert.ok(await page.evaluate(() => window.__tankQA.getMatchState().tanks.some((t) => t.cls === 'apache')), 'bots field Apache');
   await page.locator('.fcs-engage-btn').click();
 
   // Sweep the pointer across 900 px in measured steps, wrapping through 360°.
@@ -164,7 +166,7 @@ try {
     await page.keyboard.down('w');
     let total = 0, last = start.flight.pitch;
     for (let i = 0; i < 8; i++) {
-      await advance(start.cls === 'apache' ? 0.69 : 0.51);
+      await advance(start.cls === 'apache' ? 0.77 : 0.51);
       const next = await player();
       total += angleDelta(next.flight.pitch, last);
       last = next.flight.pitch;
@@ -186,7 +188,7 @@ try {
   }
   await mouseFlight();
   await flipFlight();
-  assert.equal(await page.evaluate(() => window.__tankQA.getRenderStats().rocketsLeft), 2, 'free-look clicks do not fire missiles');
+  assert.equal(await page.evaluate(() => window.__tankQA.getRenderStats().rocketsLeft), 4, 'free-look clicks do not fire missiles');
   // Reset aim after moving to the edge of the viewport in the pointer test.
   await page.evaluate(() => window.__tankQA.teleportForTest(0, -420, 0));
   const birdBefore = await player();
@@ -202,9 +204,9 @@ try {
   assert.equal(birdAfter.flight.throttle, 1);
   await page.mouse.click(560, 350);
   await page.keyboard.down('Space');
-  await page.evaluate(() => window.__tankQA.fastForward(0.8));
+  await page.evaluate(() => window.__tankQA.fastForward(1.4));
   await page.keyboard.up('Space');
-  assert.equal(await page.evaluate(() => window.__tankQA.getRenderStats().rocketsLeft), 0, 'Little Bird fires its missile pair');
+  assert.equal(await page.evaluate(() => window.__tankQA.getRenderStats().rocketsLeft), 0, 'Little Bird fires its 4-missile salvo');
   await page.mouse.click(560, 350, { button: 'right' });
   for (let i = 0; i < 11; i++) await page.mouse.wheel(0, -100);
   await page.waitForFunction(() => window.__tankQA.getCamDebug().fov < 4.2);
@@ -291,7 +293,7 @@ try {
   await page.locator('.fcs-fpv.is-active').waitFor();
   await page.locator('.fcs-marker-layer.is-fpv').waitFor({ state: 'attached' });
   await page.evaluate(() => window.__tankQA.fastForward(2.5));
-  assert.ok(parseInt(await page.locator('.fcs-fpv-cooldown').innerText(), 10) < 9, 'FPV cooldown ticks while flying');
+  assert.ok(parseInt(await page.locator('.fcs-fpv-cooldown').innerText(), 10) < 5, 'FPV cooldown ticks while flying');
   await page.waitForFunction(() => window.__tankQA.getCamDebug().fov === 95);
   await orbit(true);
   console.log('360° free-look, optic restoration, input isolation, pause, and quick-Q switching passed');
@@ -394,12 +396,12 @@ try {
     const flight = { ...intent, flightYaw: 0, collectiveAdjust: 1, steer: 0 };
     const neutral = { ...flight, throttle: 0, collectiveAdjust: 0 };
     let missiles = 0, burst = 0;
-    for (let i = 0; i < 162; i++) bird.stepKinematics(dt, { ...flight, throttle: i < 26 ? 1 : 0, fireCannon: i === 108, fireMG: i < 70 }, flat, [], {
+    for (let i = 0; i < 200; i++) bird.stepKinematics(dt, { ...flight, throttle: i < 26 ? 1 : 0, fireCannon: i === 108, fireMG: i < 70 }, flat, [], {
       onFireCannon: (_t, pos, _dir, shell) => { if (pos.y > 3 && shell.id === 'littlebird_missile') missiles++; },
       onFireMG: (_t, _pos, _dir, shell) => { if (shell.id === 'littlebird_mg') burst++; },
     });
     check(bird.position.y > 8 && bird.position.z > 12 && bird.rotorAngle > 0, 'aircraft climbs, moves, and spins its rotor');
-    check(missiles === 2 && burst > 8, `aircraft fires missiles and its machine gun (${missiles} missiles, ${burst} MG rounds)`);
+    check(missiles === 4 && burst > 8, `aircraft fires 4 missiles and its minigun (${missiles} missiles, ${burst} MG rounds)`);
     check(bird.hullTilt.x > 0.4 && bird.velocity.z > 9, 'forward cyclic pitches the aircraft and accelerates it');
     const inertia = bird.velocity.z;
     const pitch = bird.hullTilt.x;
@@ -417,11 +419,12 @@ try {
     for (const cls of ['littlebird', 'apache']) {
       const craft = mkTank(cls, true);
       for (let i = 0; i < 60; i++) craft.stepKinematics(dt, { ...neutral, throttle: 1, steer: -1 }, flat, []);
-      const pitchRate = cls === 'apache' ? 1.14 : 1.52, rollRate = cls === 'apache' ? 1.08 : 1.44;
+      const pitchRate = cls === 'apache' ? (2.0 / 3) * 1.6 * 0.95 : 1.52;
+      const rollRate = cls === 'apache' ? (2.0 / 3) * 1.6 * 0.9 : 1.44;
       check(near(craft.hullTilt.x, pitchRate) && near(craft.hullTilt.z, rollRate), `${cls}: one-second keyboard pitch and bank`);
       craft.respawnAt(v(), 0);
       craft.stepKinematics(dt, { ...neutral, flightYaw: -Math.PI / 2 }, flat, []);
-      check(near(craft.hullYaw / dt, cls === 'apache' ? -3.6 : -5.6), `${cls}: quicker yaw slew cap`);
+      check(near(craft.hullYaw / dt, cls === 'apache' ? -3.2 : -5.6), `${cls}: quicker yaw slew cap`);
       check(craft.position.y === 0 && craft.flightThrottle === 0, `${cls}: cyclic alone changes no throttle`);
       craft.respawnAt(v(), 0);
       for (let i = 0; i < 600; i++) craft.stepKinematics(dt, { ...neutral, collectiveAdjust: 1 }, flat, []);
@@ -451,22 +454,65 @@ try {
     apache.stepKinematics(dt, { ...neutral, fireCannon: true }, flat, [], {
       onFireCannon: (_t, pos, _dir, shell) => launches.push([pos.x, pos.y, shell.splashRadius, shell.splashDamage]),
     });
-    check(launches.length === 16 && apache.rocketsLeft === 0 && near(apache.cannonCooldown, 4.5),
+    check(launches.length === 16 && apache.rocketsLeft === 0 && near(apache.cannonCooldown, 6.5),
       'Apache launches all 16 rounds on the trigger step then reloads');
     check(new Set(launches.map(([x, y]) => `${x},${y}`)).size === 16 &&
-      launches.every(([, , radius, damage]) => radius > 13 && damage > 380),
+      launches.every(([, , radius, damage]) => radius >= 12 && damage >= 300),
     'Apache fires a high-yield missile from each distinct mount');
     const reloadBird = mkTank('littlebird', true);
     reloadBird.stepKinematics(dt, { ...neutral, fireCannon: true }, flat, []);
-    for (let i = 0; i < 45 && reloadBird.rocketsLeft > 0; i++) reloadBird.stepKinematics(dt, neutral, flat, []);
-    check(reloadBird.rocketsLeft === 0 && near(reloadBird.cannonCooldown, 1.75), 'Little Bird starts a 1.75 s reload after the second missile');
-    for (const [craft, seconds] of [[apache, 4.5], [reloadBird, 1.75]]) {
+    for (let i = 0; i < 80 && reloadBird.rocketsLeft > 0; i++) reloadBird.stepKinematics(dt, neutral, flat, []);
+    check(reloadBird.rocketsLeft === 0 && near(reloadBird.cannonCooldown, 2.25), 'Little Bird starts a 2.25 s reload after 4 missiles');
+    for (const [craft, seconds] of [[apache, 6.5], [reloadBird, 2.25]]) {
       const reloadSteps = Math.round(seconds / dt);
       for (let i = 1; i < reloadSteps; i++) craft.stepKinematics(dt, neutral, flat, []);
       check(craft.rocketsLeft === 0, `${craft.stats.vehicleClass}: pod stays empty until reload ends`);
       for (let i = 0; i < 2; i++) craft.stepKinematics(dt, neutral, flat, []);
       check(craft.rocketsLeft === craft.stats.salvoSize, `${craft.stats.vehicleClass}: full pod when reload ends`);
     }
+    // Verify aircraft explodes on ground impact after lifting off!
+    const crashHeli = mkTank('apache', true);
+    for (let i = 0; i < 150; i++) crashHeli.stepKinematics(dt, { ...neutral, collectiveAdjust: 1 }, flat, []);
+    check(crashHeli.position.y > 5 && crashHeli.alive, 'Apache climbs before crash test');
+    let crashExploded = false;
+    for (let i = 0; i < 480 && crashHeli.alive; i++) {
+      crashHeli.stepKinematics(dt, { ...neutral, collectiveAdjust: -1 }, flat, [], {
+        onCrashExplosion: () => { crashExploded = true; },
+      });
+    }
+    check(!crashHeli.alive && crashExploded, 'Apache explodes on ground contact after takeoff');
+
+    // Verify IFV fires finite muzzle/coax rounds (bug fix regression test)
+    const testIfv = mkTank('ifv', true);
+    let ifvShots = 0;
+    for (let i = 0; i < 20; i++) {
+      testIfv.stepKinematics(dt, { ...intent, throttle: 0, fireCannon: true }, flat, [], {
+        onFireMG: (_t, pos, dir) => {
+          if (Number.isFinite(pos.x) && Number.isFinite(pos.y) && Number.isFinite(pos.z) &&
+              Number.isFinite(dir.x) && Number.isFinite(dir.y) && Number.isFinite(dir.z)) ifvShots++;
+        },
+      });
+    }
+    check(ifvShots >= 4, `IFV fires valid finite 30mm rounds (${ifvShots})`);
+
+    // Verify Anti-Air fires SAMs, twin 35mm, and deploys flares
+    const testAA = mkTank('aa', true);
+    let aaSams = 0, aaFlak = 0, aaFlares = 0;
+    for (let i = 0; i < 3; i++) {
+      testAA.stepKinematics(dt, { ...intent, throttle: 0, fireCannon: i === 0, fireMG: i === 0, deployFlare: i === 0 }, flat, [], {
+        onFireCannon: () => aaSams++,
+        onFireMG: () => aaFlak++,
+        onDeployFlare: () => aaFlares++,
+      });
+    }
+    check(aaSams >= 1 && aaFlak >= 1 && aaFlares === 1 && testAA.flaresLeft === 5,
+      `Anti-Air fires SAM (${aaSams}), 35mm (${aaFlak}), and flares (${aaFlares})`);
+
+    // Verify Self-Destruct kills cleanly
+    const sdTank = mkTank('normal', true);
+    let sdExploded = false;
+    sdTank.selfDestruct(() => { sdExploded = true; });
+    check(!sdTank.alive && sdExploded && sdTank.lastKillReason === 'SELF-DESTRUCT', 'Self-destruct destroys vehicle cleanly');
     assertNoEmpty('after aircraft');
     const victim = mkTank('heavy', false, v(0, 0, 10));
     const effects = new EffectsManager(scene);
@@ -526,7 +572,7 @@ try {
     };
     fireAtGun(victim);
     check(gun.health < launchHealth && gun.health > 0, 'an enemy projectile removes some gun drone health');
-    for (let i = 0; i < 20; i++) fireAtGun(victim);
+    for (let i = 0; i < 40; i++) fireAtGun(victim);
     check(gun.health === 0 && gun.phase === 'fall' && manager.stats.shotDown === 1, 'repeated enemy fire shoots down the gun drone');
     const lastBlast = manager.lastDetonation.t;
     for (let i = 0; i < 240 && gun.alive; i++) gun.step(dt, null, manager);
@@ -535,10 +581,10 @@ try {
 
     shooter.alive = true;
     const bomb = manager.launch(shooter);
-    check(bomb && manager.cooldownLeft(shooter) === 9, 'FPV timer starts at launch');
+    check(bomb && manager.cooldownLeft(shooter) === 5, 'FPV timer starts at launch');
     manager.playerInput = input;
     manager.update(2, scene);
-    check(manager.cooldownLeft(shooter) === 7 && bomb.alive, 'FPV cooldown counts down in flight');
+    check(manager.cooldownLeft(shooter) === 3 && bomb.alive, 'FPV cooldown counts down in flight');
     bomb.pos.set(0, 8, 10);
     bomb.phase = 'fall';
     bomb.vel.set(0, -20, 0);
@@ -558,7 +604,7 @@ try {
     oldTarget.takeDamage(300, bomb.pos, bomb.pos.clone().add(v(0, 3)), v(0, -1), 'cannon', oldWarhead, { blastCenter: bomb.pos, blastRadius: 5 });
     const integrity = (tank) => [...tank.modules.values()].reduce((sum, m) => sum + m.integrity, 0);
     check(!newTarget.alive || integrity(newTarget) < integrity(oldTarget) - 0.5, 'FPV direct hit deals substantially more module damage');
-    check(manager.cooldownLeft(shooter) === 7, 'impact does not restart the FPV cooldown');
+    check(manager.cooldownLeft(shooter) === 3, 'impact does not restart the FPV cooldown');
     const waterLanding = new DroneEntity('blue', shooter, false, false, v(0, -0.9), 0);
     waterLanding.phase = 'fall';
     const lostBeforeWater = manager.stats.lost;

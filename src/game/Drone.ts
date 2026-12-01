@@ -9,24 +9,24 @@ import { findByName, setVisible, userData } from './engine/scene';
 
 export const FPV_WARHEAD_SPEC: ShellSpec = {
   id: 'fpv_warhead', shortCode: 'FPV', displayName: 'FPV WARHEAD', muzzleSpeed: 0,
-  directDamage: 650, splashDamage: 520, splashRadius: 9, penetrationDepth: 0.8, penMm: 260,
-  moduleDamage: { slug: 2, spall: 0.8, spallCount: 14 }, spallCount: 10, spallWeight: 0.5,
-  explosionScale: 1.35, tracerColorRGB: [9, 9, 9], dispersionRad: 0,
+  directDamage: 920, splashDamage: 720, splashRadius: 12.5, penetrationDepth: 1.5, penMm: 480,
+  moduleDamage: { slug: 2.6, spall: 1.0, spallCount: 18 }, spallCount: 14, spallWeight: 0.55,
+  explosionScale: 1.6, tracerColorRGB: [9, 9, 9], dispersionRad: 0,
 };
 
-const BOT_FLIGHT_TIME = 65, PLAYER_COOLDOWN = 9, BOT_COOLDOWN = 25, BOT_SPEED = 26 * 0.6;
-const PLAYER_MIN_SPEED = 0, PLAYER_MAX_SPEED = 34, PLAYER_DEFAULT_SPEED = 24;
+const BOT_FLIGHT_TIME = 65, PLAYER_COOLDOWN = 5, BOT_COOLDOWN = 16, BOT_SPEED = 22;
+const PLAYER_MIN_SPEED = 0, PLAYER_MAX_SPEED = 48, PLAYER_DEFAULT_SPEED = 32;
 
 export type DronePhase = 'launch' | 'fly' | 'fall' | 'dead';
 export type DroneKind = 'gun' | 'fpv';
 export type PilotInput = { dmx: number; dmy: number; up: boolean; down: boolean; fire: boolean; keys: ReadonlySet<string> };
 
-const GUN_HEALTH = 45;
+const GUN_HEALTH = 95;
 export const DRONE_BELT: ShellSpec = {
-  ...FPV_WARHEAD_SPEC, id: 'drone_mg', shortCode: 'MG', displayName: 'DRONE MACHINE GUN',
-  muzzleSpeed: 540, directDamage: 12, splashDamage: 0, splashRadius: 0, explosionScale: 0,
-  penetrationDepth: 0.5, penMm: 13, moduleDamage: { slug: 0.22, spall: 0.06, spallCount: 2 },
-  spallCount: 2, dispersionRad: 0.012, tracerColorRGB: [6.4, 5, 2.4],
+  ...FPV_WARHEAD_SPEC, id: 'drone_mg', shortCode: '20MM', displayName: 'DRONE 20MM AUTOCANNON',
+  muzzleSpeed: 680, directDamage: 32, splashDamage: 0, splashRadius: 0, explosionScale: 0,
+  penetrationDepth: 1.0, penMm: 46, moduleDamage: { slug: 0.62, spall: 0.18, spallCount: 4 },
+  spallCount: 4, dispersionRad: 0.008, tracerColorRGB: [8.4, 5.6, 2.2],
 };
 
 let droneSeq = 0;
@@ -141,7 +141,7 @@ export class DroneEntity {
     this.syncMesh();
     this.gunDelay -= dt;
     if (this.phase === 'fly' && this.muzzle && this.operator && input?.fire && this.gunDelay <= 0) {
-      this.gunDelay = 0.086;
+      this.gunDelay = 0.068;
       mgr.onFireMG?.(this.operator, this.muzzle.getPosition(), this.forward(_fwd), DRONE_BELT);
     }
   }
