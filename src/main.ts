@@ -231,7 +231,7 @@ async function bootstrap(): Promise<void> {
 
   const scene = app.root;
   const camera = new Entity('player_camera');
-  camera.addComponent('camera', { fov: 58, nearClip: 0.3, farClip: 1400, aspectRatio: window.innerWidth / window.innerHeight });
+  camera.addComponent('camera', { fov: 58, nearClip: 0.35, farClip: 2600, aspectRatio: window.innerWidth / window.innerHeight });
   camera.camera!.toneMapping = TONEMAP_ACES;
   scene.addChild(camera);
 
@@ -395,8 +395,8 @@ async function bootstrap(): Promise<void> {
         ally: isAlly,
         spotted: false,
       });
-      riverSidePrev.push([0, 0]);
-      riverCrossings.push([0, 0]);
+      riverSidePrev.push(Array(world.riverCount).fill(0));
+      riverCrossings.push(Array(world.riverCount).fill(0));
     }
   };
   match.onBotReplaced = (botIndex, tank) => {
@@ -447,9 +447,9 @@ async function bootstrap(): Promise<void> {
   const radarMounds = world.getMoundRadarSamples();
 
   // River ford telemetry: per-bot side flips across each centreline
-  const riverSidesNow = [0, 0];
-  const riverSidePrev: number[][] = bots.map(() => [0, 0]);
-  const riverCrossings: number[][] = bots.map(() => [0, 0]);
+  const riverSidesNow: number[] = Array(world.riverCount).fill(0);
+  const riverSidePrev: number[][] = bots.map(() => Array(world.riverCount).fill(0));
+  const riverCrossings: number[][] = bots.map(() => Array(world.riverCount).fill(0));
 
   // Cursor-lock prompt (top-center)
   const lockBannerEl = document.createElement('button');
@@ -835,8 +835,8 @@ async function bootstrap(): Promise<void> {
       }
 
       if (m.isAlly) {
-        // Allies: small blue chevron + callsign, visible out to 400m, no LOS test
-        if (dist > 400) {
+        // Allies: small blue chevron + callsign, visible out to 950m, no LOS test
+        if (dist > 950) {
           m.el.style.display = 'none';
           continue;
         }
@@ -848,8 +848,8 @@ async function bootstrap(): Promise<void> {
         continue;
       }
 
-      // Enemies: existing spot-range + LOS rules
-      const maxSpotDist = fpv ? 420 : controller.sniperZoom ? 460 : 235;
+      // Enemies: spot-range + LOS rules scaled to expanded battlefield
+      const maxSpotDist = fpv ? 650 : controller.sniperZoom ? 900 : human.stats.airModel === 'jet' ? 950 : 420;
       if (dist > maxSpotDist) {
         m.el.style.display = 'none';
         continue;
@@ -1088,7 +1088,7 @@ async function bootstrap(): Promise<void> {
             if (!ally.alive || ally.team !== human.team) continue;
             const sdx = ally.position.x - e.position.x;
             const sdz = ally.position.z - e.position.z;
-            const spotRange = ally.stats.vehicleClass === 'humvee' ? 380 : ally.stats.vehicleClass === 'aa' ? 320 : 220;
+            const spotRange = ally.stats.vehicleClass === 'humvee' ? 680 : ally.stats.vehicleClass === 'aa' || ally.stats.vehicleClass === 'f22' ? 560 : 380;
             if (sdx * sdx + sdz * sdz <= spotRange * spotRange) {
               u.spotted = true;
               break;
@@ -1456,7 +1456,7 @@ async function bootstrap(): Promise<void> {
     },
     setCameraForTest: (px: number, py: number, pz: number, lx: number, ly: number, lz: number) => {
       cameraOverrideActive = true;
-      camera.getPosition().set(px, py, pz);
+      camera.setPosition(px, py, pz);
       camera.lookAt(lx, ly, lz);
       camera.getWorldTransform();
     },
@@ -1805,8 +1805,8 @@ async function bootstrap(): Promise<void> {
         };
         for (let i = 0; i < 30; i++) {
           const ang = rng() * Math.PI * 2;
-          const rad = 10 + rng() * 30;
-          const bz = i % 2 === 0 ? -420 : 420;
+          const rad = 10 + rng() * 35;
+          const bz = i % 2 === 0 ? -920 : 920;
           const x = Math.cos(ang) * rad;
           const z = bz + Math.sin(ang) * rad;
           const depth = world.getWaterDepthAt(x, z);

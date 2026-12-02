@@ -110,7 +110,7 @@ function renderControls(el: HTMLDListElement, kind: GuideKind): void {
   }
   el.replaceChildren(rows);
 }
-const RADAR_RANGE_METERS = 220;
+const RADAR_RANGE_METERS = 420;
 const RADAR_SCOPE_RADIUS = 84;
 
 
@@ -1156,7 +1156,7 @@ export class HUD {
     ctx.clip();
     ctx.strokeStyle = 'rgba(143, 168, 118, 0.11)';
     ctx.lineWidth = 0.8;
-    const gridStep = 50;
+    const gridStep = 100;
     const minGX = Math.max(-H, Math.floor((playerX - RADAR_RANGE_METERS) / gridStep) * gridStep);
     const maxGX = Math.min(H, Math.ceil((playerX + RADAR_RANGE_METERS) / gridStep) * gridStep);
     const minGZ = Math.max(-H, Math.floor((playerZ - RADAR_RANGE_METERS) / gridStep) * gridStep);
@@ -1265,8 +1265,8 @@ export class HUD {
     ctx.lineTo(cx, cy + rScope);
     ctx.stroke();
 
-    const r100 = 100 * scale;
-    const r200 = 200 * scale;
+    const r100 = 200 * scale;
+    const r200 = 400 * scale;
     ctx.strokeStyle = 'rgba(143, 168, 118, 0.28)';
     ctx.lineWidth = 0.9;
     ctx.beginPath();
@@ -1358,8 +1358,8 @@ export class HUD {
     ctx.fillStyle = '#bfceb0';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('100', cx + r100 * .6, cy + r100 * .8);
-    ctx.fillText('200', cx + r200 * .6, cy + r200 * .8);
+    ctx.fillText('200', cx + r100 * .6, cy + r100 * .8);
+    ctx.fillText('400', cx + r200 * .6, cy + r200 * .8);
 
     // Fixed top lubber triangle at 12 o'clock on bezel
     ctx.fillStyle = '#E8A938';

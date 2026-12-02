@@ -8,7 +8,7 @@ const DEFAULT_SNIPER_FOV_DEG = 22; // ~2.8x optical magnification
 const DEFAULT_TP_DISTANCE = 11.5;
 const MIN_TP_DISTANCE = 7.5;
 const MAX_TP_DISTANCE = 18.0;
-const MAX_AIM_RAY_DIST = 550;
+const MAX_AIM_RAY_DIST = 1100;
 
 function wrapAnglePi(a: number): number {
   let r = (a + Math.PI) % (Math.PI * 2);
@@ -543,10 +543,10 @@ export class PlayerController {
     const fovLerp = 1 - Math.exp(-16 * safeDt);
     this.currentFovDeg += (targetFovDeg - this.currentFovDeg) * fovLerp;
     const camera = this.camera.camera!;
-    const far = this.aircraftControls ? Math.max(1400, Math.ceil((this._baseCamPos.y + 950) / 100) * 100) : 1400;
+    const far = this.aircraftControls ? Math.max(3200, Math.ceil((this._baseCamPos.y + 2400) / 100) * 100) : 2600;
     if (camera.farClip !== far) {
       camera.farClip = far;
-      camera.nearClip = Math.max(0.3, Math.min(3, far / 5000));
+      camera.nearClip = Math.max(0.35, Math.min(3.5, far / 5500));
     }
     if (!this.fpvCamPos && Math.abs(this.camera.camera!.fov - this.currentFovDeg) > 0.01) {
       this.camera.camera!.fov = this.currentFovDeg;

@@ -158,7 +158,7 @@ try {
   }
   async function flipFlight() {
     const advance = (seconds) => page.evaluate((t) => window.__tankQA.fastForward(t), seconds);
-    await page.evaluate(() => window.__tankQA.teleportForTest(0, -420, 0));
+    await page.evaluate(() => window.__tankQA.teleportForTest(0, -920, 0));
     await page.keyboard.down('Shift');
     await advance(7);
     await page.keyboard.up('Shift');
@@ -184,13 +184,13 @@ try {
     await page.keyboard.up('w');
     assert.ok(total > 5.8 && Math.cos(last) > 0.85, `${start.cls} completes a forward flip (${total.toFixed(2)} rad)`);
     assert.equal((await player()).flight.throttle, start.flight.throttle, 'flip does not change collective');
-    await page.evaluate(() => window.__tankQA.teleportForTest(0, -420, 0));
+    await page.evaluate(() => window.__tankQA.teleportForTest(0, -920, 0));
   }
   await mouseFlight();
   await flipFlight();
   assert.equal(await page.evaluate(() => window.__tankQA.getRenderStats().rocketsLeft), 4, 'free-look clicks do not fire missiles');
   // Reset aim after moving to the edge of the viewport in the pointer test.
-  await page.evaluate(() => window.__tankQA.teleportForTest(0, -420, 0));
+  await page.evaluate(() => window.__tankQA.teleportForTest(0, -920, 0));
   const birdBefore = await player();
   await page.keyboard.down('Shift');
   await page.evaluate(() => window.__tankQA.fastForward(0.65));
@@ -219,7 +219,7 @@ try {
   const paused = await page.evaluate(() => window.__tankQA.getMatchState());
   await page.waitForTimeout(250);
   assert.deepEqual(await page.evaluate(() => window.__tankQA.getMatchState()), paused, 'briefing pauses simulation');
-  await page.evaluate(() => window.__tankQA.teleportForTest(0, -420, 0));
+  await page.evaluate(() => window.__tankQA.teleportForTest(0, -920, 0));
   await page.getByRole('button', { name: 'Apache Air' }).click();
   await page.locator('.fcs-engage-btn').click();
   const render = () => page.evaluate(() => window.__tankQA.getRenderStats());
@@ -240,7 +240,7 @@ try {
   assert.equal((await render()).salvoActive, false);
   await page.keyboard.press('p');
   await page.getByRole('heading', { name: 'Battle paused' }).waitFor();
-  await page.evaluate(() => window.__tankQA.teleportForTest(0, -420, 0));
+  await page.evaluate(() => window.__tankQA.teleportForTest(0, -920, 0));
   await page.getByRole('button', { name: 'Drone Carrier Wheeled' }).click();
   assert.equal((await page.locator('.fcs-engage-main').textContent()).trim(), 'Resume battle');
   await page.locator('.fcs-engage-btn').click();
@@ -263,12 +263,12 @@ try {
   await page.mouse.move(560, 350);
   await page.keyboard.up('Alt');
   await page.evaluate(() => {
-    window.__tankQA.teleportForTest(0, -420, 0);
+    window.__tankQA.teleportForTest(0, -920, 0);
     window.__tankQA.fastForward(0.1);
   });
   const qaShell = () => page.evaluate(() => window.__tankQA.getRenderStats().activeShell);
   // Hold the controller update, not the keyboard: both Q edges arrive before the next simulation step.
-  await page.evaluate(() => window.__tankQA.setCameraForTest(0, 10, -430, 0, 2, -420));
+  await page.evaluate(() => window.__tankQA.setCameraForTest(0, 10, -930, 0, 2, -920));
   await page.keyboard.press('q');
   await page.evaluate(() => window.__tankQA.clearCameraForTest());
   await page.waitForFunction(() => window.__tankQA.getRenderStats().activeShell === 'FPV');
@@ -277,7 +277,7 @@ try {
   const primarySlot = await qaShell();
   await page.keyboard.press('2');
   await page.waitForFunction(() => window.__tankQA.getRenderStats().activeShell === 'FPV');
-  await page.evaluate(() => window.__tankQA.setCameraForTest(0, 10, -430, 0, 2, -420));
+  await page.evaluate(() => window.__tankQA.setCameraForTest(0, 10, -930, 0, 2, -920));
   await page.keyboard.press('q');
   await page.evaluate(() => window.__tankQA.clearCameraForTest());
   await page.waitForFunction((slot) => window.__tankQA.getRenderStats().activeShell === slot, primarySlot);
@@ -331,7 +331,7 @@ try {
     const near = (a, b) => Math.abs(a - b) < 1e-6;
     const v = (x = 0, y = 0, z = 0) => new Vec3(x, y, z);
     const flat = {
-      worldHalfSize: 520, getHeightAt: () => 0, getWaterDepthAt: () => 0,
+      worldHalfSize: 1150, getHeightAt: () => 0, getWaterDepthAt: () => 0,
       getNormalAt: (_x, _z, out = v()) => out.set(0, 1, 0), getRoadFactorAt: () => 0,
       getObstacles: () => [], raycastWorld: () => null, damageObstacle: () => false, blastObstacles: () => {},
     };

@@ -17,10 +17,10 @@ export interface MatchFeedEntry {
 
 const MAX_FEED = 6;
 const FEED_TTL = 8.0;
-const BASE_BLUE = { x: 0, z: -420 };
-const BASE_RED = { x: 0, z: 420 };
+const BASE_BLUE = { x: 0, z: -920 };
+const BASE_RED = { x: 0, z: 920 };
 const SPAWN_RADIUS_MIN = 0;
-const SPAWN_RADIUS_MAX = 35;
+const SPAWN_RADIUS_MAX = 48;
 
 const ALL_BOT_CLASSES: readonly VehicleClass[] = [
   'normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache', 'f22',
@@ -142,7 +142,7 @@ export class Match {
 
   public selectDuelClass(index: 0 | 1, cls: VehicleClass): void {
     const tank = this.tanks[index], base = this.baseCenter(tank.team);
-    const nearBase = tank.alive && Math.hypot(tank.position.x - base.x, tank.position.z - base.z) <= 35 &&
+    const nearBase = tank.alive && Math.hypot(tank.position.x - base.x, tank.position.z - base.z) <= 55 &&
       (tank.stats.drive !== 'air' || tank.position.y <= this.world.getHeightAt(tank.position.x, tank.position.z) + 0.8);
     this.duelPending[index] = nearBase ? null : cls;
     if (nearBase) this.mountDuelVehicle(index, cls, tank.team, tank.position, tank.hullYaw);
@@ -176,7 +176,7 @@ export class Match {
     const nearBase =
       human.alive &&
       (human.stats.drive !== 'air' || human.position.y <= this.world.getHeightAt(human.position.x, human.position.z) + 0.8) &&
-      Math.hypot(human.position.x - base.x, human.position.z - base.z) <= 35;
+      Math.hypot(human.position.x - base.x, human.position.z - base.z) <= 55;
     if (nearBase) {
       if (cls !== this.humanClass) {
         const keepTurret = human.turretRelYaw;

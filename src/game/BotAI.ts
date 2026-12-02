@@ -52,10 +52,10 @@ function idealOrbitDistForClass(cls: VehicleClass): number {
   return 96;
 }
 
-const ADVANCE_LANES = [-220, -80, 80, 220];
-const MAX_ACQUIRE_RANGE = 460;
-const AIR_AA_ACQUIRE_RANGE = 660;
-const TARGET_DROP_RANGE = 680;
+const ADVANCE_LANES = [-640, -210, 210, 640];
+const MAX_ACQUIRE_RANGE = 680;
+const AIR_AA_ACQUIRE_RANGE = 1150;
+const TARGET_DROP_RANGE = 1200;
 
 interface BotBrain {
   id: string;

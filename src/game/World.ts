@@ -3,9 +3,9 @@ import type { LoadedGameAssets } from './AssetLoader';
 import { getApp } from './engine/app';
 import { dodecahedron, Geo, plane } from './engine/geometry';
 import { enableInstanceColor, InstancedMesh } from './engine/instancing';
-import { addShaderHooks, standard } from './engine/materials';
-import { applyMat4, Box3, clamp, composeMat, decomposeMat, lerp, linearColor, Mat4, negate, Quat, quatFromAxisAngle, quatFromEuler, quatFromUnitVectors, setLocalEulerRad, srgb, Vec3 } from './engine/math';
-import { findByName, group, meshNode, setVisible } from './engine/scene';
+import { addShaderHooks, cloneStandardMaterial, standard } from './engine/materials';
+import { clamp, composeMat, decomposeMat, lerp, linearColor, Mat4, negate, Quat, quatFromAxisAngle, quatFromEuler, quatFromUnitVectors, setLocalEulerRad, srgb, Vec3 } from './engine/math';
+import { findByName, group, meshNode } from './engine/scene';
 import type { ObstacleCollider, ObstacleKind, TerrainQuery, WorldRayHit } from './types';
 
 interface LandmarkPad {
@@ -35,11 +35,48 @@ interface PropBatchSlot {
   parts: readonly { mesh: InstancedMesh; local: Mat4 }[];
 }
 
+interface IndexedObstacle extends ObstacleCollider {
+  _gridStamp?: number;
+}
+
+interface MassifDef {
+  x: number;
+  z: number;
+  rx: number;
+  rz: number;
+  peak: number;
+  seedX: number;
+  seedZ: number;
+}
+
 const PROP_DURABILITY: Record<ObstacleKind, number> = {
   building: 340, station: 260, tower: 210, rock: 95, barrier: 75, tree: 28, crates: 16,
 };
-const TERRAIN_SIZE = 1240;
-const TERRAIN_SEGMENTS = 256;
+
+const TERRAIN_SIZE = 2640;
+const TERRAIN_SEGMENTS = 384;
+const TERRAIN_STRIDE = TERRAIN_SEGMENTS + 1;
+const TERRAIN_HALF = TERRAIN_SIZE * 0.5;
+const TERRAIN_INV_CELL = TERRAIN_SEGMENTS / TERRAIN_SIZE;
+
+const OBS_CELL_SIZE = 64;
+const OBS_GRID_MIN = -1344;
+const OBS_GRID_DIM = 42;
+const OBS_GRID_MAX = OBS_GRID_MIN + OBS_GRID_DIM * OBS_CELL_SIZE;
+
+const BASE_BLUE_Z = -920;
+const BASE_RED_Z = 920;
+
+const INTERIOR_MASSIFS: readonly MassifDef[] = [
+  // Western Alpine Massif (~64m peak)
+  { x: -620, z: -110, rx: 255, rz: 245, peak: 64, seedX: 3.7, seedZ: -2.1 },
+  // Eastern Crag Mountain (~72m peak)
+  { x: 640, z: 140, rx: 265, rz: 255, peak: 72, seedX: -5.2, seedZ: 4.3 },
+  // Northwest Overwatch Peak (~54m peak)
+  { x: -580, z: 640, rx: 220, rz: 212, peak: 54, seedX: 8.1, seedZ: 1.9 },
+  // Southeast Highland Peak (~52m peak)
+  { x: 590, z: -620, rx: 220, rz: 212, peak: 52, seedX: -2.9, seedZ: -7.4 },
+];
 
 interface MoundDef {
   x: number;
@@ -110,18 +147,37 @@ function fbm(x: number, z: number): number {
   return v;
 }
 
+/** Jagged ridged multifractal noise (1 - |noise|) for alpine peaks and crags. */
+function ridgedFbm(x: number, z: number): number {
+  let v = 0;
+  let amp = 0.54;
+  let freq = 1;
+  let weight = 1;
+  for (let i = 0; i < 4; i++) {
+    let n = 1 - Math.abs(valueNoise(x * freq, z * freq) * 2 - 1);
+    n = n * n * weight;
+    weight = clamp(n * 1.75, 0.25, 1.0);
+    v += n * amp;
+    freq *= 2.07;
+    amp *= 0.48;
+  }
+  return v;
+}
+
 function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
   return t * t * (3 - 2 * t);
 }
 
 export class World implements TerrainQuery {
-  public readonly worldHalfSize = 520;
+  public readonly worldHalfSize = 1150;
   public readonly root = group('battlefield_world');
   public readonly sunLight: Entity;
 
   private readonly pads: LandmarkPad[] = [];
-  private readonly obstacles: ObstacleCollider[] = [];
+  private readonly obstacles: IndexedObstacle[] = [];
+  private readonly obsGrid: IndexedObstacle[][] = Array.from({ length: OBS_GRID_DIM * OBS_GRID_DIM }, () => []);
+  private obsVisitStamp = 1;
   private readonly fallingProps: FallingPropAnim[] = [];
   private readonly propBatchSlots = new Map<ObstacleCollider, PropBatchSlot>();
   private readonly propInstanceMatrix = new Mat4();
@@ -129,7 +185,10 @@ export class World implements TerrainQuery {
   private rubbleIndex = 0;
   public onObstacleDestroyed?: (obstacle: ObstacleCollider) => void;
   private grassMesh: InstancedMesh | null = null;
-  private terrainPositions!: Geo;
+  private grassMat: StandardMaterial | null = null;
+  private readonly playerPosUniform = new Float32Array(3);
+  private readonly heightGrid = new Float32Array(TERRAIN_STRIDE * TERRAIN_STRIDE);
+  private heightGridReady = false;
   private grassTimeUniform = { value: 0 };
   private readonly animatedMaterials: StandardMaterial[] = [];
   private elapsedTime = 0;
@@ -140,7 +199,7 @@ export class World implements TerrainQuery {
   // Grass chunk streaming: 40 m cells, lazily computed tuft caches; the
   // InstancedMesh is refilled from chunks within GRASS_VIEW of the camera.
   private static readonly GRASS_CHUNK = 40;
-  private static readonly GRASS_VIEW = 150;
+  private static readonly GRASS_VIEW = 155;
   private static readonly GRASS_CAPACITY = 6200;
   private grassDensity = 1;
   private grassDirty = true;
@@ -160,6 +219,31 @@ export class World implements TerrainQuery {
   private lastShadowSnapX = Infinity;
   private lastShadowSnapZ = Infinity;
 
+  /** River definitions before level sampling (levels need heightBeforeRivers). */
+  private readonly riverProtos: Omit<RiverDef, 'levels'>[] = [
+    // Southern River (~z = -430), meanders ±68 m, half-width 12.2..15.2 m
+    {
+      z0: -430,
+      ampA: 46, kA: (Math.PI * 2) / 920, phaseA: -2.46,
+      ampB: 22, kB: (Math.PI * 2) / 410, phaseB: 1.9,
+      halfWBase: 13.7, halfWAmp: 1.5, halfWK: (Math.PI * 2) / 540, halfWPhase: 1.1,
+    },
+    // Central Valley River (~z = +15), dramatic S-curve meanders ±82 m, half-width 13.2..17.0 m
+    {
+      z0: 15,
+      ampA: 58, kA: (Math.PI * 2) / 2520, phaseA: Math.PI,
+      ampB: 24, kB: (Math.PI * 2) / 560, phaseB: 0.5,
+      halfWBase: 15.1, halfWAmp: 1.9, halfWK: (Math.PI * 2) / 620, halfWPhase: 2.3,
+    },
+    // Northern River (~z = +450), meanders ±65 m, half-width 12.2..15.2 m
+    {
+      z0: 450,
+      ampA: 44, kA: (Math.PI * 2) / 960, phaseA: 2.22,
+      ampB: 21, kB: (Math.PI * 2) / 430, phaseB: 0.7,
+      halfWBase: 13.7, halfWAmp: 1.5, halfWK: (Math.PI * 2) / 580, halfWPhase: 3.7,
+    },
+  ];
+
   constructor(
     private readonly scene: Entity,
     private readonly assets: LoadedGameAssets
@@ -169,16 +253,16 @@ export class World implements TerrainQuery {
     const appScene = getApp().scene;
     appScene.skybox = assets.skyBox;
     appScene.envAtlas = assets.skyEnvAtlas;
-    appScene.skyboxIntensity = 0.92;
-    appScene.ambientLight = srgb('#3d4638');
+    appScene.skyboxIntensity = 0.94;
+    appScene.ambientLight = srgb('#3f483b');
     appScene.fog.type = FOG_EXP2;
     appScene.fog.color = srgb('#9eb0ba');
-    appScene.fog.density = 0.0011;
+    appScene.fog.density = 0.00046;
 
     this.sunLight = new Entity('afternoon_sun');
     this.sunLight.addComponent('light', {
-      type: 'directional', color: srgb('#fff1d6'), intensity: 2.65 / Math.PI,
-      castShadows: true, shadowResolution: 1536, shadowDistance: 340, numCascades: 2,
+      type: 'directional', color: srgb('#fff1d6'), intensity: 2.68 / Math.PI,
+      castShadows: true, shadowResolution: 1536, shadowDistance: 360, numCascades: 2,
       shadowBias: -0.00045, normalOffsetBias: 0.025,
     });
     this.sunLight.setPosition(110, 145, -85);
@@ -194,40 +278,106 @@ export class World implements TerrainQuery {
     this.buildInstancedSteppeGrass();
   }
 
+  /** Attenuator in [0, 1]: 0 inside river corridors, 1 well outside them. */
+  private riverValleyMask(x: number, z: number, innerPad: number, outerPad: number): number {
+    let mask = 1;
+    for (let i = 0; i < this.riverProtos.length; i++) {
+      const r = this.riverProtos[i];
+      const lat = Math.abs(z - this.riverCentreZProto(r, x));
+      const hw = this.riverHalfWidthProto(r, x);
+      const m = smoothstep(hw + innerPad, hw + outerPad, lat);
+      if (m < mask) mask = m;
+    }
+    return mask;
+  }
+
+  /** 1 inside base staging circles (r <= 68m) or 140m forward takeoff strips, smoothly fading out. */
+  private baseAndRunwayFlattenWeight(x: number, z: number): number {
+    let w = 0;
+    const dBlue = Math.hypot(x, z - BASE_BLUE_Z);
+    if (dBlue < 74) {
+      w = Math.max(w, 1 - smoothstep(46, 74, dBlue));
+    }
+    const dRed = Math.hypot(x, z - BASE_RED_Z);
+    if (dRed < 74) {
+      w = Math.max(w, 1 - smoothstep(46, 74, dRed));
+    }
+    // Clear flat forward takeoff strips extending ~150m toward center from each base
+    const absX = Math.abs(x);
+    if (absX < 30) {
+      const latW = 1 - smoothstep(15, 30, absX);
+      if (z >= BASE_BLUE_Z - 40 && z <= BASE_BLUE_Z + 185) {
+        const blueStrip = smoothstep(BASE_BLUE_Z - 40, BASE_BLUE_Z - 5, z)
+          * (1 - smoothstep(BASE_BLUE_Z + 140, BASE_BLUE_Z + 185, z));
+        w = Math.max(w, latW * blueStrip);
+      }
+      if (z <= BASE_RED_Z + 40 && z >= BASE_RED_Z - 185) {
+        const redStrip = smoothstep(BASE_RED_Z + 40, BASE_RED_Z + 5, z)
+          * (1 - smoothstep(BASE_RED_Z - 140, BASE_RED_Z - 185, z));
+        w = Math.max(w, latW * redStrip);
+      }
+    }
+    return w;
+  }
+
   private rawSteppeHeight(x: number, z: number): number {
-    // Rolling central steppe hills (+/- 6.4m) with gentle tank hull-down defilade hollows
-    const macro = fbm(x * 0.0052 + 3.1, z * 0.0052 - 1.7) * 6.4;
-    const mid = fbm(x * 0.016 - 5.4, z * 0.016 + 2.8) * 1.65;
+    // Rolling valley floor & steppe swells (+/- 7.5m) with tactical defilade hollows
+    const macro = fbm(x * 0.0036 + 3.1, z * 0.0036 - 1.7) * 7.2;
+    const mid = fbm(x * 0.0125 - 5.4, z * 0.0125 + 2.8) * 1.95;
     let h = macro + mid;
 
-    // Slightly flatten main roads so driving roads feels graded & engineered
     const road = this.getRoadFactorAt(x, z);
-    h *= 1 - road * 0.32;
+    // Gentle grading along highways and ring roads
+    h *= 1 - road * 0.36;
 
-    // Base staging meadows: flatten around both team bases (0, ±420)
-    const dBlue = Math.hypot(x - 0, z + 420);
-    if (dBlue < 46) {
-      const w = 1 - smoothstep(14, 46, dBlue);
-      h = lerp(h, 0.0, w * 0.85);
-    }
-    const dRed = Math.hypot(x - 0, z - 420);
-    if (dRed < 46) {
-      const w = 1 - smoothstep(14, 46, dRed);
-      h = lerp(h, 0.0, w * 0.85);
+    // Valley pass mask keeps main rivers and canyon highways navigable
+    const riverPass = this.riverValleyMask(x, z, 14, 86);
+    const nsCenter = this.nsHighwayCenterX(z);
+    const ewCenter = this.ewHighwayCenterZ(x);
+    const roadPass = Math.min(
+      smoothstep(18, 62, Math.abs(x - nsCenter)),
+      smoothstep(18, 62, Math.abs(z - ewCenter))
+    );
+    const massifMask = riverPass * (0.14 + 0.86 * roadPass) * (1 - road * 0.65);
+
+    // 4 Interior Mountain Massifs with sculpted ridged alpine crests and valley passes
+    for (let i = 0; i < INTERIOR_MASSIFS.length; i++) {
+      const m = INTERIOR_MASSIFS[i];
+      const nx = (x - m.x) / m.rx;
+      const nz = (z - m.z) / m.rz;
+      const r2 = nx * nx + nz * nz;
+      if (r2 >= 1) continue;
+      const r = Math.sqrt(r2);
+      const peakShape = Math.pow(1 - r, 1.55) * (1 + 0.55 * r);
+      const ridge = ridgedFbm(x * 0.0072 + m.seedX, z * 0.0072 + m.seedZ);
+      const fineRidge = ridgedFbm(x * 0.017 - m.seedZ, z * 0.017 + m.seedX);
+      const spur = 0.44 + 0.82 * ridge + 0.24 * fineRidge;
+      const crag = (valueNoise(x * 0.028 - m.seedZ, z * 0.028 + m.seedX) - 0.35) * 6.5 * (1 - r);
+      h += (peakShape * m.peak * spur + crag * peakShape) * massifMask;
     }
 
-    // Outer perimeter ridge beyond the playable ~470 m square, rising toward the 620 m terrain edge
+    // Alpine Perimeter Mountain Ring (boxDist > 1050 rising toward 1320m, peaks 85-155m)
     const boxDist = Math.max(Math.abs(x), Math.abs(z));
-    if (boxDist > 470) {
-      const ridgeT = smoothstep(470, 600, boxDist);
-      const ridgeDetail = 0.7 + 0.6 * valueNoise(x * 0.025, z * 0.025);
-      h += ridgeT * 21.0 * ridgeDetail;
+    if (boxDist > 1050) {
+      const ringT = Math.pow(smoothstep(1050, 1300, boxDist), 1.15);
+      const ridgeA = ridgedFbm(x * 0.0044 + 4.3, z * 0.0044 - 2.7);
+      const ridgeB = ridgedFbm(x * 0.0105 - 6.1, z * 0.0105 + 3.4);
+      const peakAmp = 85 + 72 * clamp(ridgeA * 0.78 + ridgeB * 0.44 - 0.10, 0, 1);
+      // Carve alpine valley exits where the 3 rivers cross the perimeter
+      const exitNotch = this.riverValleyMask(x, z, 18, 108);
+      h += ringT * peakAmp * (0.04 + 0.96 * exitNotch);
+    }
+
+    // Base staging areas (r=68m) + forward takeoff strips (~150m): flat, dry, obstacle-free
+    const baseW = this.baseAndRunwayFlattenWeight(x, z);
+    if (baseW > 0) {
+      h = lerp(h, 0.0, baseW);
     }
 
     return h;
   }
 
-  /** Cosine-falloff hull-down mounds (34 deterministic bumps across the steppe). */
+  /** Cosine-falloff hull-down mounds (85 deterministic bumps across valleys & flanks). */
   private moundHeightAt(x: number, z: number): number {
     let h = 0;
     for (let i = 0; i < this.mounds.length; i++) {
@@ -243,7 +393,7 @@ export class World implements TerrainQuery {
     return h;
   }
 
-  /** Terrain height before river carving (raw steppe + mounds + landmark pads). */
+  /** Terrain height before river carving (raw steppe + massifs + mounds + landmark pads). */
   private heightBeforeRivers(x: number, z: number): number {
     let h = this.rawSteppeHeight(x, z) + this.moundHeightAt(x, z);
     for (let i = 0; i < this.pads.length; i++) {
@@ -259,24 +409,42 @@ export class World implements TerrainQuery {
 
   private initLandmarkPads(): void {
     const padSpecs: Omit<LandmarkPad, 'elevation'>[] = [
-      // Central crossroads ruined apartment blocks
-      { x: 38, z: 28, innerRadius: 15, outerRadius: 28 },
-      { x: -46, z: -18, innerRadius: 15, outerRadius: 28 },
-      // Northern abandoned fuel depot
-      { x: 14, z: 126, innerRadius: 15, outerRadius: 28 },
-      // Guard tower checkpoints
-      { x: -94, z: 96, innerRadius: 10, outerRadius: 20 },
-      { x: 106, z: -88, innerRadius: 10, outerRadius: 20 },
-      // Outer-map ruined compounds
-      { x: -210, z: -60, innerRadius: 15, outerRadius: 28 },
-      { x: 190, z: -30, innerRadius: 15, outerRadius: 28 },
-      { x: -160, z: 280, innerRadius: 15, outerRadius: 28 },
-      // Outer guard towers
-      { x: -250, z: 40, innerRadius: 10, outerRadius: 20 },
-      { x: 260, z: -50, innerRadius: 10, outerRadius: 20 },
-      // Supply crate depots
-      { x: -120, z: -55, innerRadius: 8, outerRadius: 16 },
-      { x: 130, z: 45, innerRadius: 8, outerRadius: 16 },
+      // 14 Ruined apartment compounds
+      { x: 48, z: 128, innerRadius: 15, outerRadius: 28 },
+      { x: -54, z: -108, innerRadius: 15, outerRadius: 28 },
+      { x: -285, z: -145, innerRadius: 15, outerRadius: 28 },
+      { x: 295, z: 165, innerRadius: 15, outerRadius: 28 },
+      { x: -250, z: 235, innerRadius: 15, outerRadius: 28 },
+      { x: 255, z: -225, innerRadius: 15, outerRadius: 28 },
+      { x: -860, z: 255, innerRadius: 15, outerRadius: 28 },
+      { x: 875, z: -245, innerRadius: 15, outerRadius: 28 },
+      { x: -340, z: -645, innerRadius: 15, outerRadius: 28 },
+      { x: 240, z: -670, innerRadius: 15, outerRadius: 28 },
+      { x: -235, z: 675, innerRadius: 15, outerRadius: 28 },
+      { x: 350, z: 650, innerRadius: 15, outerRadius: 28 },
+      { x: -915, z: -585, innerRadius: 15, outerRadius: 28 },
+      { x: 910, z: 610, innerRadius: 15, outerRadius: 28 },
+      // 4 Fuel station depots
+      { x: 28, z: 285, innerRadius: 15, outerRadius: 28 },
+      { x: -36, z: -265, innerRadius: 15, outerRadius: 28 },
+      { x: -475, z: 290, innerRadius: 15, outerRadius: 28 },
+      { x: 485, z: -285, innerRadius: 15, outerRadius: 28 },
+      // 10 Guard tower checkpoints
+      { x: -118, z: 138, innerRadius: 10, outerRadius: 20 },
+      { x: 122, z: -126, innerRadius: 10, outerRadius: 20 },
+      { x: -44, z: -545, innerRadius: 10, outerRadius: 20 },
+      { x: 46, z: 565, innerRadius: 10, outerRadius: 20 },
+      { x: -425, z: -260, innerRadius: 10, outerRadius: 20 },
+      { x: 435, z: 275, innerRadius: 10, outerRadius: 20 },
+      { x: -690, z: -650, innerRadius: 10, outerRadius: 20 },
+      { x: 700, z: 670, innerRadius: 10, outerRadius: 20 },
+      { x: -865, z: 685, innerRadius: 10, outerRadius: 20 },
+      { x: 875, z: -675, innerRadius: 10, outerRadius: 20 },
+      // Supply crate depot pads
+      { x: -165, z: -170, innerRadius: 9, outerRadius: 17 },
+      { x: 170, z: 175, innerRadius: 9, outerRadius: 17 },
+      { x: -445, z: -610, innerRadius: 9, outerRadius: 17 },
+      { x: 450, z: 600, innerRadius: 9, outerRadius: 17 },
     ];
 
     for (const p of padSpecs) {
@@ -287,22 +455,43 @@ export class World implements TerrainQuery {
     }
   }
 
-  public getHeightAt(x: number, z: number): number {
+  /** Analytical terrain height evaluated once per grid vertex during startup. */
+  private computeHeightAt(x: number, z: number): number {
     let h = this.heightBeforeRivers(x, z);
     for (let i = 0; i < this.rivers.length; i++) {
       const r = this.rivers[i];
       const cz = this.riverCentreZ(r, x);
       const lat = Math.abs(z - cz);
       const hw = this.riverHalfWidth(r, x);
-      // Bank blend zone ends ~6 m past the waterline; beyond it terrain is untouched
-      if (lat >= hw + 6) continue;
+      // Bank blend zone ends ~7 m past the waterline; beyond it terrain is untouched
+      if (lat >= hw + 7) continue;
       const level = this.riverLevelAt(r, x);
       const silt = valueNoise(x * 0.11 + 7.7, z * 0.11 - 3.1) - 0.5;
-      const shelf = smoothstep(hw * 0.48, hw + 1.9, lat + silt * 1.2);
-      const bed = level + lerp(-1.04 + silt * 0.19, 0.58, shelf);
-      h = lerp(bed, h, smoothstep(hw + 1.6, hw + 6, lat));
+      // Keep flat fordable riverbed past 0.72*hw (> 6.875m grid cell) so baked triangles match exact depth
+      const shelf = smoothstep(hw * 0.72, hw + 1.9, lat + silt * 0.85);
+      const bed = level + lerp(-1.01 + silt * 0.14, 0.58, shelf);
+      h = lerp(bed, h, smoothstep(hw + 1.6, hw + 7, lat));
     }
     return h;
+  }
+
+  /** O(1) triangle-exact barycentric height lookup matching the rendered terrain mesh. */
+  public getHeightAt(x: number, z: number): number {
+    if (!this.heightGridReady) return this.computeHeightAt(x, z);
+    const gx = clamp((x + TERRAIN_HALF) * TERRAIN_INV_CELL, 0, TERRAIN_SEGMENTS);
+    const gz = clamp((z + TERRAIN_HALF) * TERRAIN_INV_CELL, 0, TERRAIN_SEGMENTS);
+    const ix = gx < TERRAIN_SEGMENTS ? gx | 0 : TERRAIN_SEGMENTS - 1;
+    const iz = gz < TERRAIN_SEGMENTS ? gz | 0 : TERRAIN_SEGMENTS - 1;
+    const fx = gx - ix;
+    const fz = gz - iz;
+    const i = iz * TERRAIN_STRIDE + ix;
+    const g = this.heightGrid;
+    const east = g[i + 1];
+    const south = g[i + TERRAIN_STRIDE];
+    if (fx + fz <= 1) {
+      return g[i] * (1 - fx - fz) + east * fx + south * fz;
+    }
+    return east * (1 - fz) + south * (1 - fx) + g[i + TERRAIN_STRIDE + 1] * (fx + fz - 1);
   }
 
   /** Water depth in metres at (x,z); 0 outside river corridors. */
@@ -334,9 +523,9 @@ export class World implements TerrainQuery {
   }
 
   /** River x-extent covered by the level lookup tables. */
-  private static readonly RIVER_X_MIN = -660;
-  private static readonly RIVER_X_MAX = 660;
-  private static readonly RIVER_SAMPLE_STEP = 8;
+  private static readonly RIVER_X_MIN = -1340;
+  private static readonly RIVER_X_MAX = 1340;
+  private static readonly RIVER_SAMPLE_STEP = 12;
 
   private riverLevelAt(r: RiverDef, x: number): number {
     const fx = clamp(
@@ -344,77 +533,72 @@ export class World implements TerrainQuery {
       0,
       r.levels.length - 1.001
     );
-    const i0 = Math.floor(fx);
+    const i0 = fx | 0;
     const t = fx - i0;
     return r.levels[i0] + (r.levels[i0 + 1] - r.levels[i0]) * t;
   }
 
-  /** Deterministic hull-down mounds: cosine domes kept off bases, roads, rivers, pads. */
+  /** Deterministic hull-down mounds: 85 cosine domes kept off bases, runways, roads, rivers, pads, and peaks. */
   private initMounds(): void {
-    const rng = mulberry32(0x5eed2024);
+    const rng = mulberry32(0x5eed2026);
     const placed: { x: number; z: number; r: number }[] = [];
 
     const spotOk = (x: number, z: number, r: number): boolean => {
-      if (Math.abs(x) > 452 || Math.abs(z) > 452) return false;
-      // >= 60 m from either base centre
-      if (Math.hypot(x, z + 420) < 60 + r * 0.5) return false;
-      if (Math.hypot(x, z - 420) < 60 + r * 0.5) return false;
+      if (Math.abs(x) > 1015 || Math.abs(z) > 1015) return false;
+      // Clear of both bases and takeoff strips
+      if (Math.hypot(x, z - BASE_BLUE_Z) < 88 + r * 0.5) return false;
+      if (Math.hypot(x, z - BASE_RED_Z) < 88 + r * 0.5) return false;
+      if (Math.abs(x) < 38 + r * 0.5 && Math.abs(z) > 710 && Math.abs(z) < 980) return false;
       // Off roads
       if (this.getRoadFactorAt(x, z) > 0.15) return false;
-      // Out of river corridors (water + 6 m banks + mound radius margin)
+      // Out of river corridors (water + 7 m banks + mound radius margin)
       for (const rv of this.riverProtos) {
         const lat = Math.abs(z - this.riverCentreZProto(rv, x));
-        if (lat < this.riverHalfWidthProto(rv, x) + 6 + r * 0.6) return false;
+        if (lat < this.riverHalfWidthProto(rv, x) + 8 + r * 0.65) return false;
       }
+      // Keep mounds in valleys & gentle foothills rather than sheer mountain peaks
+      if (this.rawSteppeHeight(x, z) > 20) return false;
       // Clear of landmark pads
       for (const p of this.pads) {
         if (Math.hypot(x - p.x, z - p.z) < p.outerRadius + r * 0.5) return false;
       }
       // Min spacing between mound centres
       for (const q of placed) {
-        if (Math.hypot(x - q.x, z - q.z) < 48) return false;
+        if (Math.hypot(x - q.x, z - q.z) < 54) return false;
       }
       return true;
     };
 
     const tryAdd = (x: number, z: number, r: number, h: number): void => {
-      if (this.mounds.length >= 34 || !spotOk(x, z, r)) return;
+      if (this.mounds.length >= 85 || !spotOk(x, z, r)) return;
       this.mounds.push({ x, z, radius: r, height: h });
       placed.push({ x, z, r });
     };
 
-    // River-flank mounds first: hull-down cover beside each crossing reach
+    // River-flank mounds first: hull-down cover beside all 3 crossing reaches
     let flank = 0;
-    for (let i = 0; i < 300 && flank < 8; i++) {
+    for (let i = 0; i < 650 && flank < 24; i++) {
       const rv = this.riverProtos[i % this.riverProtos.length];
-      const x = -420 + rng() * 840;
+      const x = -960 + rng() * 1920;
       const side = rng() < 0.5 ? -1 : 1;
       const cz = this.riverCentreZProto(rv, x);
       const hw = this.riverHalfWidthProto(rv, x);
-      const z = cz + side * (hw + 15 + rng() * 20);
-      const r = 13 + rng() * 10;
+      const z = cz + side * (hw + 18 + rng() * 24);
+      const r = 14 + rng() * 12;
       const before = this.mounds.length;
-      tryAdd(x, z, r, 3 + rng() * 3.5);
+      tryAdd(x, z, r, 3.0 + rng() * 3.8);
       if (this.mounds.length > before) flank++;
     }
 
-    // Remaining mounds scattered across the steppe
-    for (let i = 0; i < 900 && this.mounds.length < 34; i++) {
-      const x = (rng() * 2 - 1) * 448;
-      const z = (rng() * 2 - 1) * 448;
-      const r = 12 + rng() * 23;
-      const h = 2.5 + rng() * 5.5;
+    // Remaining mounds scattered across the valleys and passes
+    for (let i = 0; i < 2600 && this.mounds.length < 85; i++) {
+      const x = (rng() * 2 - 1) * 1010;
+      const z = (rng() * 2 - 1) * 1010;
+      const r = 13 + rng() * 24;
+      const h = 2.6 + rng() * 5.8;
       tryAdd(x, z, r, h);
     }
   }
-
-  /** River definitions before level sampling (levels need heightBeforeRivers). */
-  private readonly riverProtos: Omit<RiverDef, 'levels'>[] = [
-    // Southern river (~z = -170), meanders ±46 m
-    { z0: -170, ampA: 32, kA: (Math.PI * 2) / 420, phaseA: 0.7, ampB: 14, kB: (Math.PI * 2) / 190, phaseB: 2.1, halfWBase: 11, halfWAmp: 2.0, halfWK: (Math.PI * 2) / 260, halfWPhase: 1.3 },
-    // Northern river (~z = +170)
-    { z0: 170, ampA: 30, kA: (Math.PI * 2) / 460, phaseA: 3.9, ampB: 15, kB: (Math.PI * 2) / 210, phaseB: 0.4, halfWBase: 11, halfWAmp: 2.0, halfWK: (Math.PI * 2) / 300, halfWPhase: 4.0 },
-  ];
 
   private riverCentreZProto(r: Omit<RiverDef, 'levels'>, x: number): number {
     return r.z0 + r.ampA * Math.sin(r.kA * x + r.phaseA) + r.ampB * Math.sin(r.kB * x + r.phaseB);
@@ -424,7 +608,7 @@ export class World implements TerrainQuery {
     return r.halfWBase + r.halfWAmp * Math.sin(r.halfWK * x + r.halfWPhase);
   }
 
-  /** Sample terrain along each centreline and smooth into a flowing water level. */
+  /** Sample terrain along each centreline and smooth into a gently flowing water level. */
   private initRivers(): void {
     const n = Math.floor((World.RIVER_X_MAX - World.RIVER_X_MIN) / World.RIVER_SAMPLE_STEP) + 1;
     for (const proto of this.riverProtos) {
@@ -433,7 +617,7 @@ export class World implements TerrainQuery {
         const x = World.RIVER_X_MIN + i * World.RIVER_SAMPLE_STEP;
         r.levels[i] = this.heightBeforeRivers(x, this.riverCentreZ(r, x));
       }
-      // Two box-blur passes (~±80 m each) -> low-frequency level that follows the land
+      // Two box-blur passes (~±120 m each) -> low-frequency level that tracks valley floor smoothly
       const radius = 10;
       const tmp = new Float32Array(n);
       for (let pass = 0; pass < 2; pass++) {
@@ -463,33 +647,98 @@ export class World implements TerrainQuery {
     return out.set(hL - hR, 2 * eps, hD - hU).normalize();
   }
 
-  public getRoadFactorAt(x: number, z: number): number {
-    // Primary North-South winding steppe road
-    const nsCenterX = 16 * Math.sin(z * 0.0135) + 6 * Math.cos(z * 0.031);
-    const dNS = Math.abs(x - nsCenterX);
-    const roadNS = 1 - smoothstep(4.2, 8.8, dNS);
-
-    // Secondary East-West tactical crossroad
-    const ewCenterZ = 8 + 15 * Math.sin(x * 0.0145);
-    const dEW = Math.abs(z - ewCenterZ);
-    const roadEW = 1 - smoothstep(3.8, 8.2, dEW);
-
-    // Outer patrol track loop at radius ~300m
-    const r = Math.hypot(x * 0.96, z * 1.04);
-    const dLoop = Math.abs(r - 300 + 12 * Math.sin(Math.atan2(z, x) * 3));
-    const roadLoop = (1 - smoothstep(3.4, 7.5, dLoop)) * 0.88;
-
-    return Math.max(roadNS, roadEW, roadLoop);
+  private nsHighwayCenterX(z: number): number {
+    // Straighten smoothly into both bases and takeoff strips
+    const straight = 1 - smoothstep(660, 810, Math.abs(z));
+    return (24 * Math.sin(z * 0.0058) + 9 * Math.cos(z * 0.0145)) * straight;
   }
 
-  /** Register a runtime obstacle (e.g. a settled wreck). Returns nothing; pass the same object to removeObstacle. */
+  private ewHighwayCenterZ(x: number): number {
+    return 12 + 26 * Math.sin(x * 0.0054) + 10 * Math.cos(x * 0.013);
+  }
+
+  public getRoadFactorAt(x: number, z: number): number {
+    // 1. Primary North-South winding highway (connects Blue and Red bases through center)
+    const dNS = Math.abs(x - this.nsHighwayCenterX(z));
+    const roadNS = 1 - smoothstep(4.5, 9.2, dNS);
+
+    // 2. East-West canyon highway
+    const dEW = Math.abs(z - this.ewHighwayCenterZ(x));
+    const roadEW = 1 - smoothstep(4.2, 8.8, dEW);
+
+    // 3. Inner tactical ring (r ≈ 410m)
+    const ang = Math.atan2(z, x);
+    const rInner = Math.hypot(x * 0.97, z * 1.03);
+    const dInner = Math.abs(rInner - 410 + 18 * Math.sin(ang * 3 + 0.5));
+    const roadInner = (1 - smoothstep(3.6, 8.0, dInner)) * 0.9;
+
+    // 4. Outer flank loop (r ≈ 790m)
+    const rOuter = Math.hypot(x * 1.02, z * 0.98);
+    const dOuter = Math.abs(rOuter - 790 + 26 * Math.sin(ang * 4 - 0.8));
+    const roadOuter = (1 - smoothstep(3.8, 8.6, dOuter)) * 0.86;
+
+    return Math.max(roadNS, roadEW, roadInner, roadOuter);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Zero-allocation 2D spatial hash grid (64m cells) for obstacles
+  // ---------------------------------------------------------------------------
+
+  private indexObstacle(obs: IndexedObstacle): void {
+    const minCx = clamp(Math.floor((obs.x - obs.radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const maxCx = clamp(Math.floor((obs.x + obs.radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const minCz = clamp(Math.floor((obs.z - obs.radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const maxCz = clamp(Math.floor((obs.z + obs.radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      const row = cz * OBS_GRID_DIM;
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        this.obsGrid[row + cx].push(obs);
+      }
+    }
+  }
+
+  private unindexObstacle(obs: IndexedObstacle): void {
+    const minCx = clamp(Math.floor((obs.x - obs.radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const maxCx = clamp(Math.floor((obs.x + obs.radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const minCz = clamp(Math.floor((obs.z - obs.radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const maxCz = clamp(Math.floor((obs.z + obs.radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      const row = cz * OBS_GRID_DIM;
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const cell = this.obsGrid[row + cx];
+        const idx = cell.indexOf(obs);
+        if (idx >= 0) {
+          const last = cell.length - 1;
+          if (idx !== last) cell[idx] = cell[last];
+          cell.pop();
+        }
+      }
+    }
+  }
+
+  private nextVisitStamp(): number {
+    this.obsVisitStamp++;
+    if (this.obsVisitStamp >= 2000000000) {
+      this.obsVisitStamp = 1;
+      for (let i = 0; i < this.obstacles.length; i++) this.obstacles[i]._gridStamp = 0;
+    }
+    return this.obsVisitStamp;
+  }
+
+  /** Register a runtime obstacle (e.g. a settled wreck). Pass the same object to removeObstacle. */
   public addObstacle(obs: ObstacleCollider): void {
-    this.obstacles.push(obs);
+    const indexed = obs as IndexedObstacle;
+    this.obstacles.push(indexed);
+    this.indexObstacle(indexed);
   }
 
   public removeObstacle(obs: ObstacleCollider): void {
-    const idx = this.obstacles.indexOf(obs);
-    if (idx >= 0) this.obstacles.splice(idx, 1);
+    const indexed = obs as IndexedObstacle;
+    const idx = this.obstacles.indexOf(indexed);
+    if (idx >= 0) {
+      this.obstacles.splice(idx, 1);
+      this.unindexObstacle(indexed);
+    }
   }
 
   public getObstacles(): readonly ObstacleCollider[] {
@@ -511,8 +760,8 @@ export class World implements TerrainQuery {
   private buildTerrainMesh(): void {
     const geo = plane(TERRAIN_SIZE, TERRAIN_SIZE, TERRAIN_SEGMENTS, TERRAIN_SEGMENTS).rotateX(-Math.PI / 2);
 
-    const pos = geo.positions, count = geo.vertexCount;
-    this.terrainPositions = geo;
+    const pos = geo.positions;
+    const count = geo.vertexCount;
     const roadAttr = new Float32Array(count);
     const meadowAttr = new Float32Array(count);
     const wetAttr = new Float32Array(count);
@@ -520,32 +769,41 @@ export class World implements TerrainQuery {
     for (let i = 0; i < count; i++) {
       const vx = pos[i * 3];
       const vz = pos[i * 3 + 2];
-      const vy = this.getHeightAt(vx, vz);
+      const vy = this.computeHeightAt(vx, vz);
       pos[i * 3 + 1] = vy;
+      this.heightGrid[i] = vy;
+
       const surface = this.riverSurfaceAt(vx, vz);
-      wetAttr[i] = surface === undefined ? 0 : 1 - smoothstep(0.08, 0.64, vy - surface);
+      wetAttr[i] = surface === undefined ? 0 : 1 - smoothstep(0.06, 0.72, vy - surface);
 
       let dirtMask = this.getRoadFactorAt(vx, vz);
-      for (const pad of this.pads) {
+      for (let p = 0; p < this.pads.length; p++) {
+        const pad = this.pads[p];
         const dp = Math.hypot(vx - pad.x, vz - pad.z);
-        if (dp < pad.outerRadius * 0.82) {
-          dirtMask = Math.max(dirtMask, (1 - smoothstep(pad.innerRadius * 0.5, pad.outerRadius * 0.82, dp)) * 0.78);
+        if (dp < pad.outerRadius * 0.85) {
+          dirtMask = Math.max(dirtMask, (1 - smoothstep(pad.innerRadius * 0.5, pad.outerRadius * 0.85, dp)) * 0.78);
         }
+      }
+      // Subtle gravel apron on base staging pads & runways
+      const runwayW = this.baseAndRunwayFlattenWeight(vx, vz);
+      if (runwayW > 0.25 && Math.abs(vx) < 18) {
+        dirtMask = Math.max(dirtMask, (1 - smoothstep(8, 18, Math.abs(vx))) * runwayW * 0.65);
       }
       roadAttr[i] = dirtMask;
       meadowAttr[i] =
-        0.58 * valueNoise(vx * 0.016 + 11.3, vz * 0.016 + 11.3) +
-        0.29 * valueNoise(vx * 0.043 - 7.1, vz * 0.043 + 23.5) +
-        0.13 * valueNoise(vx * 0.107 - 3.8, vz * 0.107 + 31.4);
+        0.58 * valueNoise(vx * 0.014 + 11.3, vz * 0.014 + 11.3) +
+        0.29 * valueNoise(vx * 0.041 - 7.1, vz * 0.041 + 23.5) +
+        0.13 * valueNoise(vx * 0.105 - 3.8, vz * 0.105 + 31.4);
     }
 
+    this.heightGridReady = true;
     geo.setAttribute('aRoadMask', roadAttr, 1, 'ATTR7');
     geo.setAttribute('aMeadowDry', meadowAttr, 1, 'ATTR8');
     geo.setAttribute('aRiverWet', wetAttr, 1, 'ATTR9');
     geo.computeNormals();
 
     const tex = this.assets.terrainTextures;
-    const mat = standard({ roughness: 0.90, metalness: 0.02, envIntensity: 0.55 });
+    const mat = standard({ roughness: 0.90, metalness: 0.02, envIntensity: 0.62 });
     mat.setAttribute('aRoadMask', 'ATTR7');
     mat.setAttribute('aMeadowDry', 'ATTR8');
     mat.setAttribute('aRiverWet', 'ATTR9');
@@ -554,7 +812,9 @@ export class World implements TerrainQuery {
     mat.setParameter('uTime', this.grassTimeUniform.value);
     this.animatedMaterials.push(mat);
 
-    // Four detail samples break tiling; the meadow field still reads from high above.
+    // /shader-max single-pass procedural PBR terrain:
+    // valley grass -> warm dry steppe -> stratified fractured granite cliff rock -> wind-swept alpine snow,
+    // procedural micro-relief contrast (dFdx/dFdy), wet riverbanks & road puddles, cloud shadows, aerial haze.
     addShaderHooks(mat, {
       vsDecl: `
         attribute float aRoadMask;
@@ -580,7 +840,11 @@ export class World implements TerrainQuery {
         varying float vRoadMask;
         varying float vMeadowDry;
         varying float vRiverWet;
-        float fastCloudNoise(vec2 p) {
+        float tPuddleMask = 0.0;
+        float tRockMask = 0.0;
+        float tSnowMask = 0.0;
+        float tCreviceAO = 1.0;
+        float tNoise(vec2 p) {
           vec2 i = floor(p), f = fract(p);
           f = f * f * (3.0 - 2.0 * f);
           float a = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453);
@@ -588,35 +852,90 @@ export class World implements TerrainQuery {
           float c = fract(sin(dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
           float d = fract(sin(dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
           return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+        float tFbm(vec2 p) {
+          return tNoise(p) * 0.62 + tNoise(p * 2.13 + vec2(13.7, -8.4)) * 0.38;
         }`,
       albedo: `
-        vec2 terrainXZ = vTerrainWorldPos.xz;
-        vec2 detailUV = terrainXZ * 0.145;
-        vec2 rotatedUV = mat2(0.8, 0.6, -0.6, 0.8) * terrainXZ * 0.083 + vec2(17.4, -6.1);
+        vec2 tXZ = vTerrainWorldPos.xz;
+        float tY = vTerrainWorldPos.y;
+        vec3 tN = normalize(vTerrainWorldNormal);
+        float tSlope = 1.0 - clamp(tN.y, 0.0, 1.0);
+
+        // Multi-scale anti-tiled grass & dirt detail textures
+        vec2 detailUV = tXZ * 0.145;
+        vec2 rotUV = mat2(0.8, 0.6, -0.6, 0.8) * tXZ * 0.083 + vec2(17.4, -6.1);
         float mixDetail = mix(0.19, 0.81, smoothstep(0.25, 0.74, vMeadowDry));
-        vec3 grassCol = mix(texture2D(uGrassColor, detailUV).rgb, texture2D(uGrassColor, rotatedUV).rgb, mixDetail);
+        vec3 grassCol = mix(texture2D(uGrassColor, detailUV).rgb, texture2D(uGrassColor, rotUV).rgb, mixDetail);
         vec3 dirtCol = mix(texture2D(uDirtColor, detailUV * 1.17).rgb,
-                           texture2D(uDirtColor, rotatedUV * 1.21 + 7.3).rgb, 1.0 - mixDetail);
-        float dryMeadow = smoothstep(0.32, 0.74, vMeadowDry);
-        grassCol *= mix(vec3(0.56, 0.78, 0.53), vec3(1.32, 1.04, 0.61), dryMeadow);
-        dirtCol *= mix(vec3(0.70, 0.72, 0.65), vec3(1.22, 0.99, 0.76), dryMeadow);
-        float slopeFactor = smoothstep(0.11, 0.34, 1.0 - clamp(vTerrainWorldNormal.y, 0.0, 1.0));
-        float barePatches = smoothstep(0.53, 0.78, vMeadowDry) * 0.84;
-        float splatDirt = max(max(vRoadMask * 0.96, slopeFactor * 0.88), barePatches);
-        float rutWave = sin(vTerrainWorldPos.x * 0.85 + vTerrainWorldPos.z * 0.65);
-        float puddleMask = smoothstep(0.62, 0.92, vRoadMask) * smoothstep(0.56, 0.80, vMeadowDry + rutWave * 0.18) * smoothstep(0.94, 0.995, vTerrainWorldNormal.y);
+                           texture2D(uDirtColor, rotUV * 1.21 + 7.3).rgb, 1.0 - mixDetail);
+
+        // Lush valley grass -> warm dry upland steppe
+        float elevDry = smoothstep(4.0, 26.0, tY) * 0.38;
+        float dryMeadow = clamp(smoothstep(0.30, 0.74, vMeadowDry) + elevDry, 0.0, 1.0);
+        grassCol *= mix(vec3(0.50, 0.78, 0.48), vec3(1.30, 1.02, 0.58), dryMeadow);
+        dirtCol *= mix(vec3(0.68, 0.70, 0.63), vec3(1.20, 0.98, 0.74), dryMeadow);
+
+        // Stratified fractured granite cliff rock with horizontal bedding & crevice AO
+        float macroN = tFbm(tXZ * 0.019 + vec2(4.2, -3.1));
+        float strataPhase = tY * 0.95 + macroN * 5.2 + tNoise(tXZ * 0.055) * 1.4;
+        float strataBand = 0.5 + 0.5 * sin(strataPhase * 3.14159);
+        float fracture = tNoise(vec2(tXZ.x * 0.17 + tY * 0.23, tXZ.y * 0.17 - tY * 0.19));
+        float crevice = smoothstep(0.18, 0.42, abs(fracture - 0.5) * 2.0);
+        tCreviceAO = mix(0.54, 1.0, crevice) * mix(0.84, 1.06, strataBand);
+        vec3 graniteBase = mix(vec3(0.19, 0.19, 0.20), vec3(0.37, 0.34, 0.30), strataBand * 0.75 + macroN * 0.25);
+        vec3 rockCol = graniteBase * mix(vec3(0.82), dirtCol * 1.65, 0.38) * tCreviceAO;
+
+        float barePatches = smoothstep(0.54, 0.79, vMeadowDry) * 0.80;
+        float slopeDirt = smoothstep(0.08, 0.26, tSlope) * 0.85;
+        float splatDirt = max(max(vRoadMask * 0.96, slopeDirt), barePatches);
         vec3 baseAlbedo = mix(grassCol, dirtCol, splatDirt);
-        baseAlbedo = mix(baseAlbedo, dirtCol * vec3(0.46, 0.44, 0.42), puddleMask * 0.78);
-        baseAlbedo = mix(baseAlbedo, dirtCol * vec3(0.52, 0.47, 0.39), vRiverWet * 0.85);
-        vec2 cloudUV = vTerrainWorldPos.xz * 0.0085 + vec2(uTime * 0.011, uTime * 0.005);
-        float cloudN = fastCloudNoise(cloudUV) * 0.65 + fastCloudNoise(cloudUV * 2.3 + 4.1) * 0.35;
-        dAlbedo = baseAlbedo * mix(0.68, 1.06, smoothstep(0.34, 0.68, cloudN));`,
+
+        tRockMask = clamp(max(smoothstep(0.15, 0.38, tSlope), smoothstep(19.0, 40.0, tY) * smoothstep(0.07, 0.24, tSlope + 0.05)), 0.0, 1.0);
+        tRockMask *= (1.0 - vRoadMask * 0.72);
+        baseAlbedo = mix(baseAlbedo, rockCol, tRockMask);
+
+        // Wind-swept sunlit alpine snow above y = 36m: clings to ledges & bowls, sheds off steep granite cliffs
+        float snowBreak = tNoise(tXZ * 0.048 + vec2(-9.1, 6.4));
+        float snowLine = 36.0 + (macroN - 0.5) * 18.0 + (snowBreak - 0.5) * 11.0 - tN.z * 3.5;
+        float snowElev = smoothstep(snowLine - 4.5, snowLine + 14.0, tY);
+        float snowSlope = 1.0 - smoothstep(0.14, 0.36, tSlope - (snowBreak - 0.5) * 0.08);
+        tSnowMask = clamp(snowElev * snowSlope * (1.0 - vRoadMask * 0.85), 0.0, 1.0);
+        float sastrugi = tNoise(vec2(tXZ.x * 0.09 + tXZ.y * 0.04, tXZ.y * 0.22 - tXZ.x * 0.06));
+        vec3 snowCol = mix(vec3(0.68, 0.75, 0.84), vec3(0.88, 0.90, 0.93), 0.45 + 0.55 * sastrugi);
+        baseAlbedo = mix(baseAlbedo, snowCol, tSnowMask);
+
+        // View-filtered procedural micro-relief contrast via dFdx/dFdy
+        vec2 microP = tXZ * 0.92;
+        float microFade = 1.0 - smoothstep(0.35, 1.4, length(fwidth(microP)));
+        float microH = tNoise(microP) * 0.65 + tNoise(microP * 2.35 + 5.1) * 0.35;
+        float microSlope = clamp((dFdx(microH) + dFdy(microH)) * 1.85, -0.18, 0.18) * microFade;
+        baseAlbedo *= clamp(1.0 + microSlope * mix(0.85, 1.35, tRockMask) * (1.0 - tSnowMask * 0.55), 0.78, 1.22);
+
+        // Glossy road puddles & dark wet riverbanks
+        float rutWave = sin(tXZ.x * 0.72 + tXZ.y * 0.58);
+        tPuddleMask = smoothstep(0.60, 0.90, vRoadMask)
+          * smoothstep(0.55, 0.80, vMeadowDry + rutWave * 0.18)
+          * smoothstep(0.94, 0.995, tN.y) * (1.0 - tSnowMask);
+        baseAlbedo = mix(baseAlbedo, dirtCol * vec3(0.40, 0.39, 0.38), tPuddleMask * 0.82);
+        baseAlbedo = mix(baseAlbedo, dirtCol * vec3(0.45, 0.41, 0.34), vRiverWet * 0.88);
+
+        // Drifting cloud shadows across the valley & peaks
+        vec2 cloudUV = tXZ * 0.0046 + vec2(uTime * 0.0085, uTime * 0.0042);
+        float cloudN = tNoise(cloudUV) * 0.65 + tNoise(cloudUV * 2.25 + 4.1) * 0.35;
+        baseAlbedo *= mix(0.74, 1.06, smoothstep(0.34, 0.68, cloudN));
+
+        // Subtle alpine aerial perspective haze on distant ridges
+        float camDist = length(view_position - vTerrainWorldPos);
+        float alpineHaze = smoothstep(420.0, 1950.0, camDist) * smoothstep(8.0, 95.0, tY) * 0.26;
+        dAlbedo = mix(baseAlbedo, vec3(0.56, 0.65, 0.76), alpineHaze);`,
       gloss: `
-        float rutWaveR = sin(vTerrainWorldPos.x * 0.85 + vTerrainWorldPos.z * 0.65);
-        float puddleR = smoothstep(0.62, 0.92, vRoadMask) * smoothstep(0.56, 0.80, vMeadowDry + rutWaveR * 0.18) * smoothstep(0.94, 0.995, vTerrainWorldNormal.y);
-        float terrainRoughness = mix(mix(0.92, 0.76, vRoadMask), 0.13, puddleR);
-        terrainRoughness = mix(terrainRoughness, 0.35, vRiverWet * 0.8);
-        dGlossiness = 1.0 - terrainRoughness;`,
+        float terrainRoughness = mix(0.92, 0.77, vRoadMask);
+        terrainRoughness = mix(terrainRoughness, mix(0.84, 0.72, tCreviceAO), tRockMask);
+        terrainRoughness = mix(terrainRoughness, 0.58, tSnowMask);
+        terrainRoughness = mix(terrainRoughness, 0.10, tPuddleMask);
+        terrainRoughness = mix(terrainRoughness, 0.11, vRiverWet * 0.92);
+        dGlossiness = clamp(1.0 - terrainRoughness, 0.04, 0.93);`,
     });
 
     const terrainMesh = meshNode(geo, mat, this.root, { name: 'steppe_terrain', castShadows: false, receiveShadows: true });
@@ -624,42 +943,176 @@ export class World implements TerrainQuery {
   }
 
   private populateBattlefieldProps(): void {
-    // 1. Ruined Apartment Compounds (with foundation skirt sitting flush on flattened pads)
-    this.placeRuinedBuilding('bldg_east', 38, 28, -0.35);
-    this.placeRuinedBuilding('bldg_west', -46, -18, 2.65);
-    this.placeRuinedBuilding('bldg_nw', -210, -60, 0.9);
-    this.placeRuinedBuilding('bldg_ne', 190, -30, -0.55);
-    this.placeRuinedBuilding('bldg_sw', -160, 280, 2.2);
+    const dummy = new Entity();
 
-    // 2. Northern Abandoned Fuel Station Depot
-    this.placeFuelStation('fuel_north', 14, 126, 0.18);
+    // 1. 14 Ruined Apartment Compounds — batched into shared InstancedMeshes!
+    const bldgSpecs: [string, number, number, number][] = [
+      ['bldg_c_east', 48, 128, -0.35],
+      ['bldg_c_west', -54, -108, 2.65],
+      ['bldg_mid_w', -285, -145, 0.92],
+      ['bldg_mid_e', 295, 165, -0.58],
+      ['bldg_mid_nw', -250, 235, 2.15],
+      ['bldg_mid_se', 255, -225, -1.25],
+      ['bldg_far_w', -860, 255, 0.45],
+      ['bldg_far_e', 875, -245, 2.85],
+      ['bldg_s_west', -340, -645, 1.35],
+      ['bldg_s_east', 240, -670, -2.05],
+      ['bldg_n_west', -235, 675, 0.62],
+      ['bldg_n_east', 350, 650, -0.88],
+      ['bldg_w_pass', -915, -585, 1.75],
+      ['bldg_e_pass', 910, 610, -1.45],
+    ];
+    const bldgTransforms: Mat4[] = [];
+    const bldgColliders: ObstacleCollider[] = [];
+    for (const [id, x, z, yaw] of bldgSpecs) {
+      const y = this.getHeightAt(x, z);
+      dummy.setLocalPosition(x, y, z);
+      setLocalEulerRad(dummy, 0, yaw, 0);
+      dummy.setLocalScale(1, 1, 1);
+      bldgTransforms.push(dummy.getWorldTransform().clone());
+      // Verified from asset_report.json: ruined_building bounds center is [+1.56, 6.43, +2.47]
+      const cosY = Math.cos(yaw);
+      const sinY = Math.sin(yaw);
+      const worldCx = x + 1.56 * cosY + 2.47 * sinY;
+      const worldCz = z - 1.56 * sinY + 2.47 * cosY;
+      bldgColliders.push({
+        id,
+        kind: 'building',
+        x: worldCx,
+        y,
+        z: worldCz,
+        radius: 9.6,
+        height: 13.0,
+        destructible: true,
+        destroyed: false,
+      });
+    }
+    this.addBatchedStaticModel(this.assets.models.ruined_building, bldgTransforms, true, bldgColliders);
 
-    // 3. Guard Tower Checkpoints (tower + destructible gate boom)
-    this.placeGuardTower('tower_nw', -94, 96, 0.72);
-    this.placeGuardTower('tower_se', 106, -88, -2.15);
-    this.placeGuardTower('tower_w', -250, 40, 1.15);
-    this.placeGuardTower('tower_e', 260, -50, -0.8);
+    // 2. 4 Abandoned Fuel Station Depots — batched!
+    const fuelSpecs: [string, number, number, number][] = [
+      ['fuel_north_mid', 28, 285, 0.18],
+      ['fuel_south_mid', -36, -265, -2.92],
+      ['fuel_west_flank', -475, 290, 1.12],
+      ['fuel_east_flank', 485, -285, -1.88],
+    ];
+    const fuelTransforms: Mat4[] = [];
+    const fuelColliders: ObstacleCollider[] = [];
+    for (const [id, x, z, yaw] of fuelSpecs) {
+      const y = this.getHeightAt(x, z);
+      dummy.setLocalPosition(x, y, z);
+      setLocalEulerRad(dummy, 0, yaw, 0);
+      dummy.setLocalScale(1, 1, 1);
+      fuelTransforms.push(dummy.getWorldTransform().clone());
+      fuelColliders.push({
+        id,
+        kind: 'station',
+        x,
+        y,
+        z,
+        radius: 8.8,
+        height: 6.0,
+        destructible: true,
+        destroyed: false,
+      });
+    }
+    this.addBatchedStaticModel(this.assets.models.fuel_station, fuelTransforms, true, fuelColliders);
 
-    // 4. Tactical Hesco Defensive Berms — batched into ONE InstancedMesh!
+    // 3. 10 Guard Tower Checkpoints (tower bodies + independent destructible barrier gates — both batched!)
+    const towerSpecs: [string, number, number, number][] = [
+      ['tower_c_nw', -118, 138, 0.72],
+      ['tower_c_se', 122, -126, -2.15],
+      ['tower_s_bridge', -44, -545, 0.25],
+      ['tower_n_bridge', 46, 565, 2.95],
+      ['tower_w_canyon', -425, -260, 1.15],
+      ['tower_e_canyon', 435, 275, -0.82],
+      ['tower_sw_flank', -690, -650, 0.55],
+      ['tower_ne_flank', 700, 670, -2.48],
+      ['tower_nw_pass', -865, 685, 1.42],
+      ['tower_se_pass', 875, -675, -1.62],
+    ];
+    const towerTemplate = this.assets.models.guard_tower;
+    const gateTemplate = findByName(towerTemplate, 'barrier_gate');
+    const towerTransforms: Mat4[] = [];
+    const towerColliders: ObstacleCollider[] = [];
+    const gateTransforms: Mat4[] = [];
+    const gateColliders: ObstacleCollider[] = [];
+    const invTowerRoot = new Mat4().copy(towerTemplate.getWorldTransform()).invert();
+    const gateLocal = gateTemplate ? new Mat4().mul2(invTowerRoot, gateTemplate.getWorldTransform()) : null;
+
+    for (const [id, x, z, yaw] of towerSpecs) {
+      const y = this.getHeightAt(x, z);
+      dummy.setLocalPosition(x, y, z);
+      setLocalEulerRad(dummy, 0, yaw, 0);
+      dummy.setLocalScale(1, 1, 1);
+      const towerWorld = dummy.getWorldTransform().clone();
+      towerTransforms.push(towerWorld);
+      towerColliders.push({
+        id,
+        kind: 'tower',
+        x,
+        y,
+        z,
+        radius: 3.05,
+        height: 10.45,
+        destructible: true,
+        destroyed: false,
+      });
+
+      if (gateTemplate && gateLocal) {
+        gateTransforms.push(new Mat4().mul2(towerWorld, gateLocal));
+        const cosY = Math.cos(yaw);
+        const sinY = Math.sin(yaw);
+        gateColliders.push({
+          id: `${id}_gate`,
+          kind: 'barrier',
+          x: x + 7.5 * cosY,
+          y,
+          z: z - 7.5 * sinY,
+          radius: 2.3,
+          height: 2.3,
+          destructible: true,
+          lightCover: true,
+          destroyed: false,
+        });
+      }
+    }
+    this.addBatchedStaticModel(towerTemplate, towerTransforms, true, towerColliders, gateTemplate ?? undefined);
+    if (gateTemplate && gateTransforms.length > 0) {
+      this.addBatchedStaticModel(gateTemplate, gateTransforms, false, gateColliders);
+    }
+
+    // 4. 26 Tactical Hesco Defensive Berm Clusters — batched into ONE InstancedMesh!
     const bermClusters: { cx: number; cz: number; yaw: number; count: number }[] = [
-      { cx: 12, cz: -34, yaw: 0.12, count: 4 },
-      { cx: -18, cz: 46, yaw: -0.45, count: 4 },
-      { cx: 68, cz: 10, yaw: 1.35, count: 3 },
-      { cx: -76, cz: -58, yaw: 0.65, count: 3 },
-      { cx: -4, cz: 102, yaw: 0.08, count: 4 },
-      { cx: 64, cz: -115, yaw: -0.5, count: 3 },
-      { cx: -150, cz: -85, yaw: 0.3, count: 4 },
-      { cx: 150, cz: 80, yaw: -1.2, count: 4 },
-      { cx: -280, cz: -30, yaw: 1.9, count: 3 },
-      { cx: 280, cz: 60, yaw: 0.55, count: 3 },
-      { cx: -60, cz: -300, yaw: -0.9, count: 4 },
-      { cx: 80, cz: 320, yaw: 2.4, count: 3 },
-      { cx: -330, cz: 95, yaw: 0.15, count: 3 },
-      { cx: 330, cz: -95, yaw: -2.6, count: 3 },
+      { cx: 18, cz: -72, yaw: 0.14, count: 4 },
+      { cx: -22, cz: 94, yaw: -0.42, count: 4 },
+      { cx: 88, cz: 112, yaw: 1.32, count: 3 },
+      { cx: -92, cz: -88, yaw: 0.65, count: 3 },
+      { cx: -8, cz: 235, yaw: 0.08, count: 4 },
+      { cx: 74, cz: -215, yaw: -0.5, count: 3 },
+      { cx: -210, cz: -120, yaw: 0.3, count: 4 },
+      { cx: 215, cz: 135, yaw: -1.2, count: 4 },
+      { cx: -355, cz: -45, yaw: 1.85, count: 3 },
+      { cx: 365, cz: 78, yaw: 0.55, count: 3 },
+      { cx: -75, cz: -330, yaw: -0.88, count: 4 },
+      { cx: 85, cz: 345, yaw: 2.4, count: 4 },
+      { cx: -380, cz: 220, yaw: 0.22, count: 3 },
+      { cx: 390, cz: -210, yaw: -2.55, count: 3 },
+      { cx: -145, cz: -570, yaw: 0.45, count: 4 },
+      { cx: 155, cz: 585, yaw: -0.52, count: 4 },
+      { cx: -485, cz: -560, yaw: 1.1, count: 3 },
+      { cx: 495, cz: 565, yaw: -1.25, count: 3 },
+      { cx: -690, cz: 240, yaw: 0.35, count: 4 },
+      { cx: 705, cz: -235, yaw: 2.75, count: 4 },
+      { cx: -290, cz: -745, yaw: -0.35, count: 3 },
+      { cx: 295, cz: 745, yaw: 0.42, count: 3 },
+      { cx: -790, cz: -550, yaw: 1.65, count: 3 },
+      { cx: 805, cz: 540, yaw: -1.55, count: 3 },
+      { cx: -105, cz: 720, yaw: 0.18, count: 4 },
+      { cx: 105, cz: -720, yaw: -0.18, count: 4 },
     ];
     const wallTransforms: Mat4[] = [];
     const wallColliders: ObstacleCollider[] = [];
-    const dummy = new Entity();
     let wallIdx = 0;
     for (const c of bermClusters) {
       const cosY = Math.cos(c.yaw);
@@ -668,6 +1121,7 @@ export class World implements TerrainQuery {
         const offset = (i - (c.count - 1) * 0.5) * 3.05;
         const wx = c.cx + cosY * offset;
         const wz = c.cz - sinY * offset;
+        if (this.getWaterDepthAt(wx, wz) > 0.02 || this.baseAndRunwayFlattenWeight(wx, wz) > 0.1) continue;
         const wy = this.getHeightAt(wx, wz) - 0.04;
         dummy.setLocalPosition(wx, wy, wz);
         setLocalEulerRad(dummy, 0, c.yaw, 0);
@@ -688,32 +1142,35 @@ export class World implements TerrainQuery {
     }
     this.addBatchedStaticModel(this.assets.models.barrier_wall, wallTransforms, false, wallColliders);
 
-    // 5. Destructible Supply Crate Stacks near compounds & checkpoints
+    // 5. ~34 Destructible Supply Crate Stacks — batched into ONE InstancedMesh!
     const crateCoords: [number, number, number][] = [
-      [25, 22, 0.3],
-      [28, 34, 1.1],
-      [-33, -22, -0.4],
-      [-55, -8, 0.8],
-      [26, 120, -0.2],
-      [-2, 122, 0.6],
-      [-88, 88, 0.5],
-      [98, -80, -0.7],
-      [15, -39, 0.2],
-      [-22, 51, 1.0],
-      [72, 14, -0.3],
-      [-72, -52, 0.4],
-      // Supply depots: loose stacks around the two depot pads
-      [-126, -50, 0.4], [-118, -52, 1.2], [-122, -60, 2.1], [-130, -58, 0.9],
-      [126, 40, -0.6], [134, 42, 0.8], [130, 50, 1.9], [124, 52, 0.2],
-      [138, 36, 2.6], [-114, -62, 1.7],
+      [34, 122, 0.3], [38, 136, 1.1],
+      [-40, -114, -0.4], [-64, -98, 0.8],
+      [40, 278, -0.2], [14, 282, 0.6],
+      [-24, -258, 0.5], [-48, -262, -0.7],
+      [-110, 130, 0.5], [114, -118, -0.7],
+      [-274, -138, 0.2], [284, 158, 1.0],
+      [-240, 226, -0.3], [244, -218, 0.4],
+      [-462, 282, 0.8], [472, -278, -0.9],
+      [-328, -636, 0.25], [228, -662, 1.4],
+      [-224, 666, -0.5], [338, 640, 0.9],
+      [-848, 246, 0.4], [862, -236, -0.6],
+      // 4 Supply depot clusters
+      [-170, -166, 0.4], [-162, -168, 1.2], [-166, -176, 2.1],
+      [166, 170, -0.6], [174, 172, 0.8], [170, 180, 1.9],
+      [-450, -606, 0.5], [-442, -608, 1.6], [-446, -616, 2.4],
+      [446, 596, -0.4], [454, 598, 1.1], [450, 606, 2.0],
     ];
+    const crateTransforms: Mat4[] = [];
+    const crateColliders: ObstacleCollider[] = [];
     crateCoords.forEach(([cx, cz, yaw], idx) => {
+      if (this.getWaterDepthAt(cx, cz) > 0.02) return;
       const cy = this.getHeightAt(cx, cz) - 0.03;
-      const crate = this.assets.models.supply_crates.clone();
-      crate.setLocalPosition(cx, cy, cz);
-      setLocalEulerRad(crate, 0, yaw, 0);
-      this.root.addChild(crate);
-      this.obstacles.push({
+      dummy.setLocalPosition(cx, cy, cz);
+      setLocalEulerRad(dummy, 0, yaw, 0);
+      dummy.setLocalScale(1, 1, 1);
+      crateTransforms.push(dummy.getWorldTransform().clone());
+      crateColliders.push({
         id: `crate_${idx}`,
         kind: 'crates',
         x: cx,
@@ -724,25 +1181,24 @@ export class World implements TerrainQuery {
         destructible: true,
         lightCover: true,
         destroyed: false,
-        mesh: crate,
       });
     });
+    this.addBatchedStaticModel(this.assets.models.supply_crates, crateTransforms, false, crateColliders);
 
-    // 6. Deterministic Limestone Boulder Outcrops — batched into TWO InstancedMeshes (1 draw call each)!
+    // 6. ~320 Deterministic Limestone Boulder Outcrops — batched into TWO InstancedMeshes!
     const largeRockTransforms: Mat4[] = [];
     const medRockTransforms: Mat4[] = [];
     const largeRockColliders: ObstacleCollider[] = [];
     const medRockColliders: ObstacleCollider[] = [];
     let rockIdx = 0;
-    for (let i = 0; i < 120; i++) {
-      const angle = i * 2.399963 + 0.5;
-      const rad = 34 + ((i * 47) % 400);
-      const rx = Math.cos(angle) * rad;
-      const rz = Math.sin(angle) * rad;
-      if (!this.isClearForScatter(rx, rz, 8.5)) continue;
+    const rockRng = mulberry32(0x5704e);
+    for (let i = 0; i < 620 && rockIdx < 320; i++) {
+      const rx = (rockRng() * 2 - 1) * 1045;
+      const rz = (rockRng() * 2 - 1) * 1045;
+      if (!this.isClearForScatter(rx, rz, 9.0)) continue;
 
       const isLarge = i % 3 !== 0;
-      const scale = isLarge ? 0.95 + hash2(i, 7.1) * 0.65 : 0.9 + hash2(i, 3.3) * 0.55;
+      const scale = isLarge ? 0.95 + hash2(i, 7.1) * 0.72 : 0.9 + hash2(i, 3.3) * 0.58;
       const ry = this.getHeightAt(rx, rz) - 0.08 * scale;
       dummy.setLocalPosition(rx, ry, rz);
       setLocalEulerRad(dummy, 0, hash2(i, 19.3) * Math.PI * 2, 0);
@@ -765,40 +1221,45 @@ export class World implements TerrainQuery {
     this.addBatchedStaticModel(this.assets.models.boulder_large, largeRockTransforms, true, largeRockColliders);
     this.addBatchedStaticModel(this.assets.models.boulder_medium, medRockTransforms, false, medRockColliders);
 
-    // 7. Aspen Tree Clusters — 10 groves of 4-9 trees batched into shared InstancedMeshes
-    //    (trunk colliders stay solid obstacles; instancing keeps draw calls flat)
-    const treeRng = mulberry32(0x7ee5);
+    // 7. 36 Aspen/Pine Forest Groves (~250 trees) — batched into ONE set of InstancedMeshes
+    //    with canopy-only wind sway & leaf subsurface translucency!
+    const treeRng = mulberry32(0x7ee52026);
     const treeTransforms: Mat4[] = [];
     const treeColliders: ObstacleCollider[] = [];
     let treeIdx = 0;
-    const clusterCount = 10;
-    for (let c = 0; c < clusterCount; c++) {
-      // Find a clear cluster centre
+    const clusterCount = 36;
+    for (let c = 0; c < clusterCount && treeIdx < 268; c++) {
       let cx = 0;
       let cz = 0;
       let centreOk = false;
-      for (let attempt = 0; attempt < 60 && !centreOk; attempt++) {
-        cx = (treeRng() * 2 - 1) * 400;
-        cz = (treeRng() * 2 - 1) * 400;
-        centreOk = this.isClearForScatter(cx, cz, 14);
+      for (let attempt = 0; attempt < 70 && !centreOk; attempt++) {
+        cx = (treeRng() * 2 - 1) * 990;
+        cz = (treeRng() * 2 - 1) * 990;
+        if (this.getHeightAt(cx, cz) > 30) continue; // Keep trees below alpine tree line
+        centreOk = this.isClearForScatter(cx, cz, 15);
       }
       if (!centreOk) continue;
 
-      const treeCount = 4 + Math.floor(treeRng() * 6); // 4..9
+      const treeCount = 6 + Math.floor(treeRng() * 4); // 6..9 trees per grove (~250 total)
       for (let t = 0; t < treeCount; t++) {
         const ta = treeRng() * Math.PI * 2;
-        const tr = 3 + treeRng() * 15;
+        const tr = 3.5 + treeRng() * 19;
         const tx = cx + Math.cos(ta) * tr;
         const tz = cz + Math.sin(ta) * tr;
-        if (Math.abs(tx) > this.worldHalfSize - 12 || Math.abs(tz) > this.worldHalfSize - 12) continue;
+        if (Math.abs(tx) > this.worldHalfSize - 24 || Math.abs(tz) > this.worldHalfSize - 24) continue;
+        if (this.baseAndRunwayFlattenWeight(tx, tz) > 0.05) continue;
         if (this.getWaterDepthAt(tx, tz) > 0.02) continue;
-        if (this.getRoadFactorAt(tx, tz) > 0.3) continue;
+        if (this.getRoadFactorAt(tx, tz) > 0.28) continue;
+        const tyRaw = this.getHeightAt(tx, tz);
+        if (tyRaw > 33) continue;
+        const n = this.getNormalAt(tx, tz, this._rayNorm);
+        if (n.y < 0.78) continue;
 
-        const scale = 0.82 + treeRng() * 0.42;
-        const ty = this.getHeightAt(tx, tz) - 0.08 * scale;
+        const scale = 0.82 + treeRng() * 0.45;
+        const ty = tyRaw - 0.08 * scale;
         dummy.setLocalPosition(tx, ty, tz);
         setLocalEulerRad(dummy, 0, treeRng() * Math.PI * 2, 0);
-        dummy.setLocalScale(scale, scale, scale); // Strictly uniform scale!
+        dummy.setLocalScale(scale, scale, scale);
         treeTransforms.push(dummy.getWorldTransform().clone());
 
         treeColliders.push({
@@ -807,7 +1268,7 @@ export class World implements TerrainQuery {
           x: tx,
           y: ty,
           z: tz,
-          radius: 0.48 * scale, // Trunk collision cylinder
+          radius: 0.48 * scale,
           height: 14.2 * scale,
           destructible: true,
           lightCover: true,
@@ -815,27 +1276,12 @@ export class World implements TerrainQuery {
         });
       }
     }
-    this.addBatchedStaticModel(this.assets.models.tree, treeTransforms, true, treeColliders);
+    this.addBatchedStaticModel(this.assets.models.tree, treeTransforms, true, treeColliders, undefined, true);
   }
 
-  /** Match the terrain triangles at the shore, not just the driving height query. */
-  private renderedGroundAt(x: number, z: number): number {
-    const toGrid = (v: number) => clamp((v / TERRAIN_SIZE + 0.5) * TERRAIN_SEGMENTS, 0, TERRAIN_SEGMENTS);
-    const gx = toGrid(x), gz = toGrid(z);
-    const ix = Math.min(TERRAIN_SEGMENTS - 1, Math.floor(gx));
-    const iz = Math.min(TERRAIN_SEGMENTS - 1, Math.floor(gz));
-    const fx = gx - ix, fz = gz - iz;
-    const stride = TERRAIN_SEGMENTS + 1;
-    const i = iz * stride + ix;
-    const pos = this.terrainPositions.positions;
-    const east = pos[(i + 1) * 3 + 1], south = pos[(i + stride) * 3 + 1];
-    if (fx + fz <= 1) return east * fx + south * fz + pos[i * 3 + 1] * (1 - fx - fz);
-    return east * (1 - fz) + south * (1 - fx) + pos[(i + stride + 1) * 3 + 1] * (fx + fz - 1);
-  }
-
-  /** Two strips, with no reflection or refraction render passes. */
+  /** Three winding river strips with /shader-max procedural PBR water (no extra render passes). */
   private buildRiverWaterMeshes(): void {
-    const COLS = 310;
+    const COLS = 420;
     const ROWS = 21;
     const STEP = TERRAIN_SIZE / COLS;
 
@@ -847,7 +1293,7 @@ export class World implements TerrainQuery {
       const indices: number[] = [];
 
       for (let c = 0; c <= COLS; c++) {
-        const x = -TERRAIN_SIZE * 0.5 + c * STEP;
+        const x = -TERRAIN_HALF + c * STEP;
         const cz = this.riverCentreZ(r, x);
         const hw = this.riverHalfWidth(r, x) + 4.5;
         const level = this.riverLevelAt(r, x);
@@ -858,7 +1304,7 @@ export class World implements TerrainQuery {
           positions.set([x, level, z], i * 3);
           uvs.set([x, lateral], i * 2);
           const edgeFade = 1 - smoothstep(0.82, 1, Math.abs(lateral / hw));
-          depths[i] = Math.min(level - this.renderedGroundAt(x, z), 2 * edgeFade - 0.015);
+          depths[i] = Math.min(level - this.getHeightAt(x, z), 2 * edgeFade - 0.015);
         }
       }
       for (let c = 0; c < COLS; c++) {
@@ -876,11 +1322,12 @@ export class World implements TerrainQuery {
       geo.setAttribute('aWaterDepth', depths, 1, 'ATTR8');
       geo.computeNormals();
 
-      const mat = standard({ roughness: 0.13, metalness: 0, envIntensity: 1.1, transparent: true, depthWrite: false, doubleSided: true });
+      const mat = standard({ roughness: 0.09, metalness: 0.02, envIntensity: 1.25, transparent: true, depthWrite: false, doubleSided: true });
       mat.setAttribute('aWaterUv', 'ATTR7');
       mat.setAttribute('aWaterDepth', 'ATTR8');
       mat.setParameter('uTime', this.grassTimeUniform.value);
       this.animatedMaterials.push(mat);
+
       addShaderHooks(mat, {
         vsDecl: `
           attribute vec2 aWaterUv;
@@ -894,38 +1341,66 @@ export class World implements TerrainQuery {
           vWaterWorld = vPositionW;`,
         psDecl: `
           uniform float uTime;
-          uniform vec3 view_position;
           varying vec2 vWaterUv;
           varying float vWaterDepth;
           varying vec3 vWaterWorld;
-          float waterEddy(vec2 flow) { return sin(flow.x * 0.48 + flow.y * 0.63) + sin(flow.x * 0.29 - flow.y * 0.84); }
-          float waterFoam(vec2 flow, float eddy, float depth) {
-            float shore = smoothstep(0.025, 0.09, depth) * (1.0 - smoothstep(0.09, 0.27, depth));
-            float flecks = sin(flow.x * 2.2 + eddy) * sin(flow.x * 0.9 - flow.y * 3.6);
-            return shore * smoothstep(0.23, 0.83, flecks + eddy * 0.16) * 0.42;
+          float wFoamVal = 0.0;
+          float wRippleVal = 0.0;
+          float wFresnelVal = 0.02;
+          float wNoVVal = 1.0;
+          vec3 waterWaveGrad(vec2 uv, float t, float detailFade) {
+            vec2 p1 = uv * 0.42 - vec2(t * 1.15, t * 0.14);
+            vec2 p2 = vec2(uv.x * 0.78 - uv.y * 0.62, uv.x * 0.62 + uv.y * 0.78) * 0.68 - vec2(t * 0.72, -t * 0.48);
+            float w1 = sin(p1.x + sin(p1.y * 1.3) * 0.6);
+            float w2 = sin(p2.x * 1.7 + cos(p2.y * 1.4) * 0.5);
+            float w3 = (sin(uv.x * 3.1 - t * 2.8 + uv.y * 1.9) * cos(uv.y * 2.7 + t * 2.1)) * detailFade;
+            float dx = cos(p1.x) * 0.42 + cos(p2.x * 1.7) * 0.65 + cos(uv.x * 3.1 - t * 2.8 + uv.y * 1.9) * 0.55 * detailFade;
+            float dz = cos(p1.y * 1.3) * 0.35 - sin(p2.y * 1.4) * 0.50 - sin(uv.y * 2.7 + t * 2.1) * 0.45 * detailFade;
+            return vec3(dx, dz, w1 * 0.45 + w2 * 0.35 + w3 * 0.25);
           }`,
         albedo: `
           if (vWaterDepth <= 0.0) discard;
-          vec2 flow = vWaterUv - vec2(uTime * 0.92, 0.0);
-          float eddy = waterEddy(flow);
-          float foam = waterFoam(flow, eddy, vWaterDepth);
-          vec3 silt = mix(vec3(0.072, 0.083, 0.049), vec3(0.025, 0.054, 0.045), smoothstep(0.0, 1.08, vWaterDepth));
-          dAlbedo = mix(silt * (1.0 + eddy * 0.035), vec3(0.52, 0.55, 0.49), foam);`,
+          float wFade = 1.0 - smoothstep(0.18, 0.85, length(fwidth(vWaterUv)));
+          vec3 wGrad = waterWaveGrad(vWaterUv, uTime, wFade);
+          wRippleVal = wGrad.z;
+          vec3 wNorm = normalize(vec3(-wGrad.x * 0.22, 1.0, -wGrad.y * 0.22));
+          vec3 wView = normalize(view_position - vWaterWorld);
+          wNoVVal = clamp(abs(dot(wNorm, wView)), 0.0, 1.0);
+          wFresnelVal = 0.0204 + 0.9796 * pow(1.0 - wNoVVal, 5.0);
+
+          // Beer-Lambert depth absorption: clear olive-amber shallows -> deep emerald-teal channel
+          vec3 absorb = exp(-vec3(2.45, 1.12, 1.36) * max(vWaterDepth, 0.0));
+          vec3 shallowTint = vec3(0.145, 0.122, 0.064);
+          vec3 deepTint = vec3(0.014, 0.058, 0.056);
+          vec3 bodyCol = mix(deepTint, shallowTint, clamp(absorb.g, 0.0, 1.0));
+          bodyCol *= (1.0 + wRippleVal * 0.09);
+
+          // Schlick Fresnel sky reflection + sun specular glint
+          vec3 reflDir = reflect(-wView, wNorm);
+          vec3 skyRefl = mix(vec3(0.46, 0.58, 0.68), vec3(0.16, 0.36, 0.60), clamp(reflDir.y * 1.9 + wRippleVal * 0.18, 0.0, 1.0));
+          vec3 sunDir = normalize(vec3(110.0, 145.0, -85.0));
+          vec3 halfVec = normalize(sunDir + wView);
+          float sunGlint = pow(max(dot(wNorm, halfVec), 0.0), 150.0) * (0.65 + 0.35 * wFade);
+          vec3 waterCol = mix(bodyCol, skyRefl, clamp(wFresnelVal * 0.72, 0.0, 0.84)) + vec3(1.18, 1.08, 0.90) * sunGlint * 1.05;
+
+          // Animated shoreline & mid-channel rapid foam
+          vec2 flow = vWaterUv - vec2(uTime * 1.05, 0.0);
+          float shoreBand = smoothstep(0.015, 0.085, vWaterDepth) * (1.0 - smoothstep(0.095, 0.32, vWaterDepth));
+          float foamFleck = sin(flow.x * 2.1 + wRippleVal * 1.8) * sin(flow.x * 0.85 - flow.y * 3.4);
+          float shoreFoam = shoreBand * smoothstep(0.16, 0.78, foamFleck + wRippleVal * 0.25) * 0.56;
+          float rapidFoam = smoothstep(0.52, 0.92, wRippleVal) * smoothstep(0.12, 0.45, vWaterDepth) * 0.14 * wFade;
+          wFoamVal = clamp(shoreFoam + rapidFoam, 0.0, 0.72);
+          dAlbedo = mix(waterCol, vec3(0.76, 0.80, 0.78), wFoamVal);`,
         opacity: `
-          vec2 flow = vWaterUv - vec2(uTime * 0.92, 0.0);
-          float eddy = waterEddy(flow);
-          float foam = waterFoam(flow, eddy, vWaterDepth);
-          vec3 waterView = view_position - vWaterWorld;
-          float waterNoV = clamp(abs(normalize(vNormalW).y), 0.0, 1.0);
-          float fresnel = 0.0204 + 0.9796 * pow(1.0 - waterNoV, 5.0);
-          float absorption = 1.0 - exp(-1.6 * vWaterDepth / max(0.25, waterNoV));
-          dAlpha = (1.0 - (1.0 - absorption) * (1.0 - fresnel)) * smoothstep(0.0, 0.12, vWaterDepth);
-          dAlpha = max(dAlpha, foam);`,
+          #ifdef FORWARD_PASS
+            float wAbsorb = 1.0 - exp(-1.82 * vWaterDepth / max(0.24, wNoVVal));
+            float wBaseAlpha = (1.0 - (1.0 - wAbsorb) * (1.0 - wFresnelVal)) * smoothstep(0.0, 0.11, vWaterDepth);
+            dAlpha = clamp(max(wBaseAlpha, wFoamVal * 0.92), 0.0, 0.98);
+          #else
+            dAlpha = clamp(smoothstep(0.0, 0.11, vWaterDepth), 0.0, 1.0);
+          #endif`,
         gloss: `
-          vec2 flow = vWaterUv - vec2(uTime * 0.92, 0.0);
-          float eddy = waterEddy(flow);
-          float foam = waterFoam(flow, eddy, vWaterDepth);
-          dGlossiness = clamp(0.87 - 0.021 * eddy - foam * 0.34, 0.0, 1.0);`,
+          dGlossiness = clamp(0.92 - 0.03 * abs(wRippleVal) - wFoamVal * 0.48, 0.20, 0.96);`,
       });
 
       const mesh = meshNode(geo, mat, this.root, { name: 'river_water', castShadows: false, receiveShadows: true });
@@ -934,11 +1409,55 @@ export class World implements TerrainQuery {
     }
   }
 
+  /** Applies height-weighted canopy wind sway & leaf subsurface translucency to foliage materials. */
+  private makeAnimatedFoliageMaterial(src: StandardMaterial, localYOffset: number, localScaleY: number): StandardMaterial {
+    const mat = cloneStandardMaterial(src);
+    mat.setParameter('uTime', this.grassTimeUniform.value);
+    this.animatedMaterials.push(mat);
+    const invScale = 1 / Math.max(0.01, localScaleY);
+    addShaderHooks(mat, {
+      vsDecl: `
+        uniform float uTime;
+        varying float vLeafHeight;`,
+      vsLocalPosition: `
+        vec3 treeWorld = getModelMatrix()[3].xyz;
+        float treeH = clamp((${localYOffset.toFixed(3)} + vertex_position.y * ${localScaleY.toFixed(4)}) / 12.0, 0.0, 1.0);
+        float canopyW = pow(treeH, 1.6);
+        float gustA = sin(uTime * 1.45 + treeWorld.x * 0.055 + treeWorld.z * 0.042);
+        float gustB = cos(uTime * 2.65 + treeWorld.x * 0.11 - treeWorld.z * 0.09 + vertex_position.x * 3.1);
+        float flutter = sin(uTime * 5.2 + vertex_position.x * 9.0 + vertex_position.z * 8.5 + treeWorld.x * 0.3) * 0.045;
+        float swayM = (gustA * 0.18 + gustB * 0.065 + flutter) * canopyW;
+        localPos.x += swayM * ${invScale.toFixed(5)};
+        localPos.z += (swayM * 0.58 + gustB * 0.04 * canopyW) * ${invScale.toFixed(5)};`,
+      vsMainEnd: `
+        vLeafHeight = clamp((${localYOffset.toFixed(3)} + vertex_position.y * ${localScaleY.toFixed(4)}) / 14.0, 0.0, 1.0);`,
+      psDecl: `
+        varying float vLeafHeight;`,
+      albedo: `
+        vec3 leafView = normalize(view_position - vPositionW);
+        vec3 leafSun = normalize(vec3(110.0, 145.0, -85.0));
+        float leafSSS = pow(clamp(dot(leafView, -leafSun), 0.0, 1.0), 3.0) * (0.35 + 0.65 * vLeafHeight);
+        dAlbedo = clamp(dAlbedo + vec3(0.22, 0.30, 0.08) * leafSSS * 0.72, vec3(0.0), vec3(1.0));`,
+    });
+    return mat;
+  }
+
+  private isDescendantOf(node: Entity, ancestor: Entity): boolean {
+    let cur = node.parent;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+
   private addBatchedStaticModel(
     template: Entity,
     worldMatrices: readonly Mat4[],
     castShadow: boolean,
-    colliders: readonly ObstacleCollider[]
+    colliders: readonly ObstacleCollider[],
+    skipSubtree?: Entity,
+    animateFoliage = false
   ): void {
     if (worldMatrices.length === 0) return;
     const invRoot = new Mat4().copy(template.getWorldTransform()).invert();
@@ -946,11 +1465,23 @@ export class World implements TerrainQuery {
     const finalMat = new Mat4();
     const parts: { mesh: InstancedMesh; local: Mat4 }[] = [];
 
-    template.forEach((obj) => {
-      for (const mi of (obj as Entity).render?.meshInstances ?? []) {
+    template.forEach((rawObj) => {
+      const obj = rawObj as Entity;
+      if (skipSubtree && (obj === skipSubtree || this.isDescendantOf(obj, skipSubtree))) return;
+      for (const mi of obj.render?.meshInstances ?? []) {
         if (!mi.mesh || !mi.material) continue;
-        localMat.mul2(invRoot, (obj as Entity).getWorldTransform());
-        const inst = new InstancedMesh(mi.mesh, mi.material, worldMatrices.length, {
+        localMat.mul2(invRoot, obj.getWorldTransform());
+        let mat = mi.material;
+        if (animateFoliage && mat instanceof StandardMaterial) {
+          const isLeaves = mat.alphaTest > 0 || obj.name.toLowerCase().includes('leaves') || mat.name.toLowerCase().includes('leaves');
+          if (isLeaves) {
+            const d = localMat.data;
+            const localScaleY = Math.hypot(d[4], d[5], d[6]);
+            const localYOffset = d[13];
+            mat = this.makeAnimatedFoliageMaterial(mat, localYOffset, localScaleY);
+          }
+        }
+        const inst = new InstancedMesh(mi.mesh, mat, worldMatrices.length, {
           parent: this.root, castShadows: castShadow, receiveShadows: true,
         });
         for (let i = 0; i < worldMatrices.length; i++) {
@@ -962,137 +1493,54 @@ export class World implements TerrainQuery {
       }
     });
     for (let i = 0; i < colliders.length; i++) {
-      this.obstacles.push(colliders[i]);
+      this.addObstacle(colliders[i]);
       this.propBatchSlots.set(colliders[i], { index: i, world: worldMatrices[i], parts });
     }
   }
 
-  private placeRuinedBuilding(id: string, x: number, z: number, yaw: number): void {
-    const y = this.getHeightAt(x, z);
-    const bldg = this.assets.models.ruined_building.clone();
-    bldg.setLocalPosition(x, y, z);
-    setLocalEulerRad(bldg, 0, yaw, 0);
-    this.root.addChild(bldg);
-
-    // Verified from asset_report.json: ruined_building bounds center is [+1.56, 6.43, +2.47]
-    const cosY = Math.cos(yaw);
-    const sinY = Math.sin(yaw);
-    const localCx = 1.56;
-    const localCz = 2.47;
-    const worldCx = x + localCx * cosY + localCz * sinY;
-    const worldCz = z - localCx * sinY + localCz * cosY;
-
-    this.obstacles.push({
-      id,
-      kind: 'building',
-      x: worldCx,
-      y,
-      z: worldCz,
-      radius: 9.6,
-      height: 13.0,
-      destructible: true,
-      destroyed: false,
-      mesh: bldg,
-    });
-  }
-
-  private placeFuelStation(id: string, x: number, z: number, yaw: number): void {
-    const y = this.getHeightAt(x, z);
-    const station = this.assets.models.fuel_station.clone();
-    station.setLocalPosition(x, y, z);
-    setLocalEulerRad(station, 0, yaw, 0);
-    this.root.addChild(station);
-
-    this.obstacles.push({
-      id,
-      kind: 'station',
-      x,
-      y,
-      z,
-      radius: 8.8,
-      height: 6.0,
-      destructible: true,
-      destroyed: false,
-      mesh: station,
-    });
-  }
-
-  private placeGuardTower(id: string, x: number, z: number, yaw: number): void {
-    const y = this.getHeightAt(x, z);
-    const towerAssembly = this.assets.models.guard_tower.clone();
-    towerAssembly.setLocalPosition(x, y, z);
-    setLocalEulerRad(towerAssembly, 0, yaw, 0);
-    this.root.addChild(towerAssembly);
-
-    // Main 5.8x5.8m tower at local [0, 0, 0]
-    this.obstacles.push({
-      id,
-      kind: 'tower',
-      x,
-      y,
-      z,
-      radius: 3.05,
-      height: 10.45,
-      destructible: true,
-      destroyed: false,
-      mesh: towerAssembly,
-    });
-
-    // Checkpoint barrier gate sub-assembly at local [+7.5, 0, 0] (destructible if rammed!)
-    const gateNode = findByName(towerAssembly, 'barrier_gate');
-    if (gateNode) {
-      // Reparent without changing the gate's world pose so it can fall independently.
-      const world = gateNode.getWorldTransform().clone();
-      this.root.addChild(gateNode);
-      const p = new Vec3(), q = new Quat(), s = new Vec3();
-      decomposeMat(world, p, q, s);
-      gateNode.setLocalPosition(p);
-      gateNode.setLocalRotation(q);
-      gateNode.setLocalScale(s);
-      const cosY = Math.cos(yaw);
-      const sinY = Math.sin(yaw);
-      const gx = x + 7.5 * cosY;
-      const gz = z - 7.5 * sinY;
-      this.obstacles.push({
-        id: `${id}_gate`,
-        kind: 'barrier',
-        x: gx,
-        y,
-        z: gz,
-        radius: 2.3,
-        height: 2.3,
-        destructible: true,
-        lightCover: true,
-        destroyed: false,
-        mesh: gateNode,
-      });
-    }
-  }
-
   private isClearForScatter(x: number, z: number, clearance: number): boolean {
-    // Stay inside the playable square (ridge begins ~470)
-    if (Math.abs(x) > this.worldHalfSize - 20 || Math.abs(z) > this.worldHalfSize - 20) return false;
-    // Keep both base staging meadows clear
-    if (Math.hypot(x - 0, z + 420) < 44) return false;
-    if (Math.hypot(x - 0, z - 420) < 44) return false;
+    if (Math.abs(x) > this.worldHalfSize - 24 || Math.abs(z) > this.worldHalfSize - 24) return false;
+    // Keep both base staging meadows and forward takeoff strips clear
+    if (Math.hypot(x, z - BASE_BLUE_Z) < 76) return false;
+    if (Math.hypot(x, z - BASE_RED_Z) < 76) return false;
+    if (this.baseAndRunwayFlattenWeight(x, z) > 0.05) return false;
     // Keep roads clear
-    if (this.getRoadFactorAt(x, z) > 0.35) return false;
+    if (this.getRoadFactorAt(x, z) > 0.32) return false;
     // Keep out of the rivers
     if (this.getWaterDepthAt(x, z) > 0.02) return false;
     // Keep landmark pads clear
-    for (const pad of this.pads) {
-      if (Math.hypot(x - pad.x, z - pad.z) < pad.innerRadius + 4) return false;
+    for (let i = 0; i < this.pads.length; i++) {
+      const pad = this.pads[i];
+      if (Math.hypot(x - pad.x, z - pad.z) < pad.innerRadius + 5) return false;
     }
-    // Keep existing obstacles clear
-    for (const obs of this.obstacles) {
-      const minD = obs.radius + clearance * 0.45;
-      if ((x - obs.x) * (x - obs.x) + (z - obs.z) * (z - obs.z) < minD * minD) return false;
+    // Spatial hash query for existing nearby obstacles
+    const padR = clearance * 0.45;
+    const minCx = clamp(Math.floor((x - padR - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const maxCx = clamp(Math.floor((x + padR - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const minCz = clamp(Math.floor((z - padR - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const maxCz = clamp(Math.floor((z + padR - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const stamp = this.nextVisitStamp();
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      const row = cz * OBS_GRID_DIM;
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const cell = this.obsGrid[row + cx];
+        for (let k = 0; k < cell.length; k++) {
+          const obs = cell[k];
+          if (obs._gridStamp === stamp) continue;
+          obs._gridStamp = stamp;
+          const minD = obs.radius + padR;
+          const dx = x - obs.x;
+          const dz = z - obs.z;
+          if (dx * dx + dz * dz < minD * minD) return false;
+        }
+      }
     }
     return true;
   }
 
   /**
-   * Builds 7,500 lightweight GPU-instanced 4-blade grass clumps in a single fast draw call.
+   * Builds 6,200 GPU-instanced 4-blade grass clumps in a single draw call with layered
+   * wind gusts, high-frequency tip flutter, vehicle push-away bending, and backlit SSS.
    */
   private buildInstancedSteppeGrass(): void {
     const bladeCount = 4, positions: number[] = [], normals: number[] = [], colors: number[] = [];
@@ -1110,18 +1558,52 @@ export class World implements TerrainQuery {
     }
     const tuftGeo = new Geo(positions, normals);
     tuftGeo.colors = colors;
-    const tuftMat = standard({ vertexColors: true, doubleSided: true });
+    const tuftMat = standard({ vertexColors: true, doubleSided: true, roughness: 0.86, metalness: 0.0 });
     enableInstanceColor(tuftMat);
     tuftMat.setParameter('uTime', 0);
+    tuftMat.setParameter('uPlayerPos', this.playerPosUniform);
     this.animatedMaterials.push(tuftMat);
+    this.grassMat = tuftMat;
     addShaderHooks(tuftMat, {
-      vsDecl: 'uniform float uTime;',
+      vsDecl: `
+        uniform float uTime;
+        uniform vec3 uPlayerPos;
+        varying float vGrassH;`,
       vsLocalPosition: `
-        vec3 instWorld = getModelMatrix()[3].xyz;
-        float swayWeight = clamp(vertex_position.y * 2.4, 0.0, 1.0);
-        float gust = sin(uTime * 2.0 + instWorld.x * 0.14 + instWorld.z * 0.11) * 0.07;
-        localPos.x += gust * swayWeight;
-        localPos.z += gust * 0.5 * swayWeight;`,
+        mat4 gModel = getModelMatrix();
+        vec3 instWorld = gModel[3].xyz;
+        float gH = clamp(vertex_position.y / 0.44, 0.0, 1.0);
+        float swayW = pow(gH, 1.5);
+        float gustMain = sin(uTime * 1.85 + instWorld.x * 0.11 + instWorld.z * 0.085);
+        float gustCross = cos(uTime * 3.1 + instWorld.x * 0.21 - instWorld.z * 0.18);
+        float tipFlutter = sin(uTime * 6.4 + instWorld.x * 1.3 + vertex_position.x * 18.0) * 0.018;
+        float windX = (gustMain * 0.075 + gustCross * 0.025 + tipFlutter) * swayW;
+        float windZ = (gustMain * 0.042 - gustCross * 0.022 + tipFlutter * 0.7) * swayW;
+        localPos.x += windX;
+        localPos.z += windZ;
+
+        // GPU vehicle push-away grass bending
+        vec2 toTuft = instWorld.xz - uPlayerPos.xz;
+        float pDist = length(toTuft);
+        float pVert = 1.0 - smoothstep(1.8, 4.8, abs(instWorld.y - uPlayerPos.y));
+        float push = (1.0 - smoothstep(1.0, 4.6, pDist)) * pVert;
+        if (push > 0.001) {
+          vec2 pushDir = pDist > 0.001 ? toTuft / pDist : vec2(1.0, 0.0);
+          float sx2 = max(dot(gModel[0].xz, gModel[0].xz), 0.01);
+          float sz2 = max(dot(gModel[2].xz, gModel[2].xz), 0.01);
+          vec2 localPush = vec2(dot(pushDir, gModel[0].xz) / sx2, dot(pushDir, gModel[2].xz) / sz2);
+          localPos.xz += localPush * push * swayW * 0.34;
+          localPos.y *= (1.0 - 0.58 * push * swayW);
+        }`,
+      vsMainEnd: `
+        vGrassH = clamp(vertex_position.y / 0.44, 0.0, 1.0);`,
+      psDecl: `
+        varying float vGrassH;`,
+      albedo: `
+        vec3 gView = normalize(view_position - vPositionW);
+        vec3 gSun = normalize(vec3(110.0, 145.0, -85.0));
+        float gSSS = pow(clamp(dot(gView, -gSun), 0.0, 1.0), 3.0) * smoothstep(0.12, 0.95, vGrassH);
+        dAlbedo = clamp(dAlbedo + vec3(0.28, 0.34, 0.09) * gSSS * 0.85, vec3(0.0), vec3(1.0));`,
     });
     const inst = new InstancedMesh(tuftGeo, tuftMat, World.GRASS_CAPACITY, {
       name: 'steppe_grass_instanced', parent: this.root, color: true, castShadows: false, receiveShadows: false,
@@ -1140,6 +1622,7 @@ export class World implements TerrainQuery {
     const x0 = cx * CH;
     const z0 = cz * CH;
     const maxTufts = 90;
+    const bound = this.worldHalfSize - 25;
     const mats = new Float32Array(maxTufts * 16);
     const cols = new Float32Array(maxTufts * 3);
     const dummy = new Entity();
@@ -1148,14 +1631,14 @@ export class World implements TerrainQuery {
     for (let i = 0; i < 240 && count < maxTufts; i++) {
       const gx = x0 + hash2(cx * 12.9898 + i * 0.731, cz * 78.233) * CH;
       const gz = z0 + hash2(cx * 39.346 + i * 1.913, cz * 11.135 + i * 0.377) * CH;
-      if (Math.abs(gx) > 500 || Math.abs(gz) > 500) continue;
+      if (Math.abs(gx) > bound || Math.abs(gz) > bound) continue;
       if (this.getRoadFactorAt(gx, gz) > 0.22) continue;
-      // Cluster into natural organic meadow patches instead of uniform isolated dots
       if (valueNoise(gx * 0.07 + 4.2, gz * 0.07 - 2.9) < 0.34) continue;
       if (this.getWaterDepthAt(gx, gz) > 0.02) continue;
 
       let insidePad = false;
-      for (const pad of this.pads) {
+      for (let p = 0; p < this.pads.length; p++) {
+        const pad = this.pads[p];
         if (Math.hypot(gx - pad.x, gz - pad.z) < pad.innerRadius + 1.5) {
           insidePad = true;
           break;
@@ -1164,6 +1647,7 @@ export class World implements TerrainQuery {
       if (insidePad) continue;
 
       const gy = this.getHeightAt(gx, gz);
+      if (gy > 32) continue;
       const n = this.getNormalAt(gx, gz, this._rayNorm);
       if (n.y < 0.84) continue;
 
@@ -1239,7 +1723,7 @@ export class World implements TerrainQuery {
           const mx = (cx + 0.5) * CH - focusX;
           const mz = (cz + 0.5) * CH - focusZ;
           if (mx * mx + mz * mz > reachSq) continue;
-          this.grassNeeded.add((cx + 32) * 128 + (cz + 32));
+          this.grassNeeded.add((cx + 128) * 256 + (cz + 128));
         }
       }
       this.grassComputeQueue.length = 0;
@@ -1247,13 +1731,12 @@ export class World implements TerrainQuery {
     }
 
     if (this.grassComputeQueue.length === 0) {
-      // Rebuild the compute queue (nearest chunks first) when the needed set changed
       if (this.grassDirty) {
         const pending: { k: number; d: number }[] = [];
         for (const k of this.grassNeeded) {
           if (this.grassChunks.has(k)) continue;
-          const cx = Math.floor(k / 128) - 32;
-          const cz = (k % 128) - 32;
+          const cx = Math.floor(k / 256) - 128;
+          const cz = (k % 256) - 128;
           const mx = (cx + 0.5) * CH - focusX;
           const mz = (cz + 0.5) * CH - focusZ;
           pending.push({ k, d: mx * mx + mz * mz });
@@ -1267,8 +1750,8 @@ export class World implements TerrainQuery {
 
     if (this.grassComputeQueue.length > 0) {
       const k = this.grassComputeQueue.shift()!;
-      const cx = Math.floor(k / 128) - 32;
-      const cz = (k % 128) - 32;
+      const cx = Math.floor(k / 256) - 128;
+      const cz = (k % 256) - 128;
       this.grassChunks.set(k, this.computeGrassChunk(cx, cz));
       this.grassDirty = true;
     }
@@ -1318,13 +1801,28 @@ export class World implements TerrainQuery {
 
   public blastObstacles(x: number, y: number, z: number, radius: number, amount: number): void {
     if (radius <= 0 || amount <= 0) return;
-    for (const o of this.obstacles) {
-      if (o.destroyed || !o.destructible) continue;
-      const dx = o.x - x, dz = o.z - z;
-      const edge = Math.max(0, Math.hypot(dx, dz) - o.radius);
-      const dy = Math.max(o.y - y, y - o.y - o.height, 0);
-      const dist = Math.hypot(edge, dy);
-      if (dist < radius) this.damageObstacle(o, amount * (1 - dist / radius), dx, dz);
+    const minCx = clamp(Math.floor((x - radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const maxCx = clamp(Math.floor((x + radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const minCz = clamp(Math.floor((z - radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const maxCz = clamp(Math.floor((z + radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const stamp = this.nextVisitStamp();
+
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      const row = cz * OBS_GRID_DIM;
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const cell = this.obsGrid[row + cx];
+        for (let k = 0; k < cell.length; k++) {
+          const o = cell[k];
+          if (o._gridStamp === stamp) continue;
+          o._gridStamp = stamp;
+          if (o.destroyed || !o.destructible) continue;
+          const dx = o.x - x, dz = o.z - z;
+          const edge = Math.max(0, Math.hypot(dx, dz) - o.radius);
+          const dy = Math.max(o.y - y, y - o.y - o.height, 0);
+          const dist = Math.hypot(edge, dy);
+          if (dist < radius) this.damageObstacle(o, amount * (1 - dist / radius), dx, dz);
+        }
+      }
     }
   }
 
@@ -1366,55 +1864,123 @@ export class World implements TerrainQuery {
     const hitPoint = this._rayPt;
     const hitNormal = this._rayNorm.set(0, 1, 0);
 
-    // 1. Analytical vertical cylinder intersection against non-destroyed obstacles
     const dx = dir.x;
     const dy = dir.y;
     const dz = dir.z;
     const horizLenSq = dx * dx + dz * dz;
 
-    for (let i = 0; i < this.obstacles.length; i++) {
-      const obs = this.obstacles[i];
-      if (obs.destroyed) continue;
-      const ox = origin.x - obs.x;
-      const oz = origin.z - obs.z;
-      const c = ox * ox + oz * oz - obs.radius * obs.radius;
-      let first = 0, last = bestDist;
-      if (horizLenSq > 1e-7) {
-        const b = ox * dx + oz * dz;
-        if (c > 0 && b > 0) continue;
-        const disc = b * b - horizLenSq * c;
-        if (disc < 0) continue;
-        const root = Math.sqrt(disc);
-        first = (-b - root) / horizLenSq;
-        last = (-b + root) / horizLenSq;
-      } else if (c > 0) continue;
+    // 1. 2D Amanatides-Woo DDA traversal over the 64m obstacle spatial hash grid
+    const stamp = this.nextVisitStamp();
+    const testCell = (cell: readonly IndexedObstacle[]) => {
+      for (let i = 0; i < cell.length; i++) {
+        const obs = cell[i];
+        if (obs._gridStamp === stamp) continue;
+        obs._gridStamp = stamp;
+        if (obs.destroyed) continue;
+        const ox = origin.x - obs.x;
+        const oz = origin.z - obs.z;
+        const c = ox * ox + oz * oz - obs.radius * obs.radius;
+        let first = 0, last = bestDist;
+        if (horizLenSq > 1e-7) {
+          const b = ox * dx + oz * dz;
+          if (c > 0 && b > 0) continue;
+          const disc = b * b - horizLenSq * c;
+          if (disc < 0) continue;
+          const root = Math.sqrt(disc);
+          first = (-b - root) / horizLenSq;
+          last = (-b + root) / horizLenSq;
+        } else if (c > 0) continue;
 
-      let cap = false;
-      if (Math.abs(dy) > 1e-7) {
-        const t1 = (obs.y - origin.y) / dy;
-        const t2 = (obs.y + obs.height - origin.y) / dy;
-        const enter = Math.min(t1, t2);
-        if (enter > first) { first = enter; cap = true; }
-        last = Math.min(last, Math.max(t1, t2));
-      } else if (origin.y < obs.y || origin.y > obs.y + obs.height) continue;
+        let cap = false;
+        if (Math.abs(dy) > 1e-7) {
+          const t1 = (obs.y - origin.y) / dy;
+          const t2 = (obs.y + obs.height - origin.y) / dy;
+          const enter = Math.min(t1, t2);
+          if (enter > first) { first = enter; cap = true; }
+          last = Math.min(last, Math.max(t1, t2));
+        } else if (origin.y < obs.y || origin.y > obs.y + obs.height) continue;
 
-      const t = Math.max(0, first);
-      if (t > last || t >= bestDist) continue;
-      bestDist = t;
-      hitKind = 'obstacle';
-      hitObs = obs;
-      hitPoint.set(origin.x + dx * t, origin.y + dy * t, origin.z + dz * t);
-      if (t === 0) negate(hitNormal.copy(dir));
-      else if (cap) hitNormal.set(0, -Math.sign(dy), 0);
-      else hitNormal.set(hitPoint.x - obs.x, 0, hitPoint.z - obs.z).normalize();
+        const t = Math.max(0, first);
+        if (t > last || t >= bestDist) continue;
+        bestDist = t;
+        hitKind = 'obstacle';
+        hitObs = obs;
+        hitPoint.set(origin.x + dx * t, origin.y + dy * t, origin.z + dz * t);
+        if (t === 0) negate(hitNormal.copy(dir));
+        else if (cap) hitNormal.set(0, -Math.sign(dy), 0);
+        else hitNormal.set(hitPoint.x - obs.x, 0, hitPoint.z - obs.z).normalize();
+      }
+    };
+
+    if (horizLenSq <= 1e-7) {
+      if (origin.x >= OBS_GRID_MIN && origin.x < OBS_GRID_MAX && origin.z >= OBS_GRID_MIN && origin.z < OBS_GRID_MAX) {
+        const cx = Math.floor((origin.x - OBS_GRID_MIN) / OBS_CELL_SIZE);
+        const cz = Math.floor((origin.z - OBS_GRID_MIN) / OBS_CELL_SIZE);
+        testCell(this.obsGrid[cz * OBS_GRID_DIM + cx]);
+      }
+    } else {
+      // Clip ray against 2D grid bounds
+      let tEnter = 0;
+      let tExit = bestDist;
+      let enters = true;
+      if (Math.abs(dx) > 1e-9) {
+        const invX = 1 / dx;
+        let tx0 = (OBS_GRID_MIN - origin.x) * invX;
+        let tx1 = (OBS_GRID_MAX - origin.x) * invX;
+        if (tx0 > tx1) { const tmp = tx0; tx0 = tx1; tx1 = tmp; }
+        if (tx0 > tEnter) tEnter = tx0;
+        if (tx1 < tExit) tExit = tx1;
+        if (tEnter > tExit) enters = false;
+      } else if (origin.x < OBS_GRID_MIN || origin.x >= OBS_GRID_MAX) {
+        enters = false;
+      }
+      if (enters) {
+        if (Math.abs(dz) > 1e-9) {
+          const invZ = 1 / dz;
+          let tz0 = (OBS_GRID_MIN - origin.z) * invZ;
+          let tz1 = (OBS_GRID_MAX - origin.z) * invZ;
+          if (tz0 > tz1) { const tmp = tz0; tz0 = tz1; tz1 = tmp; }
+          if (tz0 > tEnter) tEnter = tz0;
+          if (tz1 < tExit) tExit = tz1;
+          if (tEnter > tExit) enters = false;
+        } else if (origin.z < OBS_GRID_MIN || origin.z >= OBS_GRID_MAX) {
+          enters = false;
+        }
+      }
+
+      if (enters) {
+        const sx = origin.x + dx * tEnter;
+        const sz = origin.z + dz * tEnter;
+        let cx = clamp(Math.floor((sx - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+        let cz = clamp(Math.floor((sz - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+        const stepX = dx > 1e-9 ? 1 : dx < -1e-9 ? -1 : 0;
+        const stepZ = dz > 1e-9 ? 1 : dz < -1e-9 ? -1 : 0;
+        const tDeltaX = stepX !== 0 ? Math.abs(OBS_CELL_SIZE / dx) : Infinity;
+        const tDeltaZ = stepZ !== 0 ? Math.abs(OBS_CELL_SIZE / dz) : Infinity;
+        let tMaxX = stepX !== 0 ? (OBS_GRID_MIN + (stepX > 0 ? cx + 1 : cx) * OBS_CELL_SIZE - origin.x) / dx : Infinity;
+        let tMaxZ = stepZ !== 0 ? (OBS_GRID_MIN + (stepZ > 0 ? cz + 1 : cz) * OBS_CELL_SIZE - origin.z) / dz : Infinity;
+
+        while (cx >= 0 && cx < OBS_GRID_DIM && cz >= 0 && cz < OBS_GRID_DIM) {
+          const cell = this.obsGrid[cz * OBS_GRID_DIM + cx];
+          if (cell.length > 0) testCell(cell);
+          const nextT = tMaxX < tMaxZ ? tMaxX : tMaxZ;
+          if (nextT > bestDist || nextT > tExit) break;
+          if (tMaxX < tMaxZ) {
+            tMaxX += tDeltaX;
+            cx += stepX;
+          } else {
+            tMaxZ += tDeltaZ;
+            cz += stepZ;
+          }
+        }
+      }
     }
 
-    // 2. Fast adaptive heightmap march + 4-step binary refinement
-    const stepBase = 3.6;
+    // 2. Adaptive heightfield march + 5-step binary refinement (O(1) heightGrid lookups)
     let prevT = 0;
-
-    for (let t = stepBase; t <= bestDist + stepBase; t += stepBase) {
-      const clampedT = Math.min(t, bestDist);
+    let t = 3.8;
+    while (prevT < bestDist) {
+      const clampedT = t < bestDist ? t : bestDist;
       const px = origin.x + dx * clampedT;
       const py = origin.y + dy * clampedT;
       const pz = origin.z + dz * clampedT;
@@ -1422,7 +1988,7 @@ export class World implements TerrainQuery {
       if (py <= this.getHeightAt(px, pz)) {
         let lo = prevT;
         let hi = clampedT;
-        for (let iter = 0; iter < 4; iter++) {
+        for (let iter = 0; iter < 5; iter++) {
           const mid = 0.5 * (lo + hi);
           if (origin.y + dy * mid <= this.getHeightAt(origin.x + dx * mid, origin.z + dz * mid)) {
             hi = mid;
@@ -1442,7 +2008,7 @@ export class World implements TerrainQuery {
       }
 
       prevT = clampedT;
-      if (clampedT >= bestDist) break;
+      t += 3.8 + clampedT * 0.022;
     }
 
     if (!hitKind) return null;
@@ -1472,15 +2038,29 @@ export class World implements TerrainQuery {
       const cx = clamp(cx0 + Math.cos(ang) * rad, -this.worldHalfSize + 24, this.worldHalfSize - 24);
       const cz = clamp(cz0 + Math.sin(ang) * rad, -this.worldHalfSize + 24, this.worldHalfSize - 24);
 
-      // Must be clear of solid obstacles
+      // Spatial hash query for nearby solid obstacles
       let blocked = false;
-      for (const obs of this.obstacles) {
-        if (obs.destroyed) continue;
-        const dSq = (cx - obs.x) * (cx - obs.x) + (cz - obs.z) * (cz - obs.z);
-        const need = obs.radius + 5.5;
-        if (dSq < need * need) {
-          blocked = true;
-          break;
+      const minCellX = clamp(Math.floor((cx - 5.5 - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+      const maxCellX = clamp(Math.floor((cx + 5.5 - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+      const minCellZ = clamp(Math.floor((cz - 5.5 - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+      const maxCellZ = clamp(Math.floor((cz + 5.5 - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+      const stamp = this.nextVisitStamp();
+      for (let gcz = minCellZ; gcz <= maxCellZ && !blocked; gcz++) {
+        const row = gcz * OBS_GRID_DIM;
+        for (let gcx = minCellX; gcx <= maxCellX && !blocked; gcx++) {
+          const cell = this.obsGrid[row + gcx];
+          for (let k = 0; k < cell.length; k++) {
+            const obs = cell[k];
+            if (obs._gridStamp === stamp) continue;
+            obs._gridStamp = stamp;
+            if (obs.destroyed) continue;
+            const dSq = (cx - obs.x) * (cx - obs.x) + (cz - obs.z) * (cz - obs.z);
+            const need = obs.radius + 5.5;
+            if (dSq < need * need) {
+              blocked = true;
+              break;
+            }
+          }
         }
       }
       if (blocked) continue;
@@ -1510,7 +2090,15 @@ export class World implements TerrainQuery {
   public update(dt: number, shadowFocusPos: Vec3, grassFocusPos?: Vec3): void {
     this.elapsedTime += dt;
     this.grassTimeUniform.value = this.elapsedTime;
-    for (const material of this.animatedMaterials) material.setParameter('uTime', this.elapsedTime);
+    for (let i = 0; i < this.animatedMaterials.length; i++) {
+      this.animatedMaterials[i].setParameter('uTime', this.elapsedTime);
+    }
+    if (this.grassMat) {
+      this.playerPosUniform[0] = shadowFocusPos.x;
+      this.playerPosUniform[1] = shadowFocusPos.y;
+      this.playerPosUniform[2] = shadowFocusPos.z;
+      this.grassMat.setParameter('uPlayerPos', this.playerPosUniform);
+    }
     this.updateGrass((grassFocusPos ?? shadowFocusPos).x, (grassFocusPos ?? shadowFocusPos).z);
 
     // Only update sun shadow frustum when player moves onto a new 3m cell
@@ -1524,7 +2112,7 @@ export class World implements TerrainQuery {
       this.sunLight.setPosition(fx + 110, fy + 145, fz - 85);
     }
 
-    // Animate toppling trees / crushed crates
+    // Animate toppling trees / crushed crates / collapsing structures
     for (let i = this.fallingProps.length - 1; i >= 0; i--) {
       const fp = this.fallingProps[i];
       fp.angVel += 4.2 * dt;
@@ -1556,7 +2144,7 @@ export class World implements TerrainQuery {
     const out: { x: number; z: number; halfWidth: number }[][] = [];
     for (const r of this.rivers) {
       const line: { x: number; z: number; halfWidth: number }[] = [];
-      for (let x = -500; x <= 500; x += 12) {
+      for (let x = -1080; x <= 1080; x += 24) {
         line.push({ x, z: this.riverCentreZ(r, x), halfWidth: this.riverHalfWidth(r, x) });
       }
       out.push(line);
