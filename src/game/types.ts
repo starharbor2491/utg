@@ -55,6 +55,14 @@ export interface WorldRayHit {
   obstacle?: ObstacleCollider;
 }
 
+export interface BaseDomeInfo {
+  readonly team: Team;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly radius: number;
+}
+
 export interface TerrainQuery {
   readonly worldHalfSize: number;
   getHeightAt(x: number, z: number): number;
@@ -74,6 +82,12 @@ export interface TerrainQuery {
   getWaterDepthAt?(x: number, z: number): number;
   /** River surface level at (x,z); 0 outside river corridors. */
   getWaterLevelAt?(x: number, z: number): number;
+  /** Base energy shield dome geometry for a given team. */
+  getBaseDome?(team: Team): BaseDomeInfo;
+  /** True when world position sits inside the specified team's energy dome. */
+  isInsideBaseDome?(team: Team, pos: Vec3): boolean;
+  /** Role-specific obstacle-free spawn pose inside the team's military base. */
+  getBaseSpawnPose?(team: Team, vehicleClass: VehicleClass, avoidPoints?: readonly Vec3[]): { pos: Vec3; yaw: number };
 }
 
 export interface NormalizedTankTemplate {
@@ -503,6 +517,12 @@ export interface HUDTelemetry {
   hitResultIntensity: number; // 0..1
   /** Kill reason of the player's most recent death (for the respawn banner). */
   deathReason: string | null;
+  /** True when the player is inside their own base dome receiving repair & resupply. */
+  baseHealing?: boolean;
+  /** True when the dead player's respawn countdown finished and Deploy is ready. */
+  awaitingRespawnDeploy?: boolean;
+  /** Vehicle currently selected in the post-death respawn vehicle chooser. */
+  selectedRespawnClass?: VehicleClass;
 
   /** World azimuth (radians) where the most recent enemy hit came from, with fade 0..1 */
   incomingDamageArc: {

@@ -8,7 +8,7 @@ const DEFAULT_SNIPER_FOV_DEG = 22; // ~2.8x optical magnification
 const DEFAULT_TP_DISTANCE = 11.5;
 const MIN_TP_DISTANCE = 7.5;
 const MAX_TP_DISTANCE = 18.0;
-const MAX_AIM_RAY_DIST = 1100;
+const MAX_AIM_RAY_DIST = 1800;
 
 function wrapAnglePi(a: number): number {
   let r = (a + Math.PI) % (Math.PI * 2);
@@ -63,6 +63,7 @@ export class PlayerController {
   private inputEnabled = true;
   private _pointerLockBlocked = false;
   private _engaged = false;
+  private _keepEngagedOnUnlock = false;
   private pendingShellSlot: 0 | 1 | 'toggle' | null = null;
   private pendingFlare = false;
   private selfDestructHold = 0;
@@ -190,7 +191,7 @@ export class PlayerController {
     this._onMouseDown = (e: MouseEvent) => {
       if (!this.inputEnabled) return;
       const targetEl = e.target as HTMLElement | null;
-      const clickedInteractiveUI = Boolean(targetEl?.closest('button, a'));
+      const clickedInteractiveUI = Boolean(targetEl?.closest('button, a, .fcs-respawn-banner'));
 
       if (!this._pointerLocked && !this._engaged) {
         if (targetEl === this.canvas) {
@@ -318,7 +319,11 @@ export class PlayerController {
       } else {
         document.body.style.cursor = '';
         if (wasLocked) {
-          this._engaged = false;
+          if (this._keepEngagedOnUnlock) {
+            this._keepEngagedOnUnlock = false;
+          } else {
+            this._engaged = false;
+          }
           this.clearHeldInput();
         }
       }
@@ -373,6 +378,15 @@ export class PlayerController {
 
   public setEngaged(engaged: boolean): void {
     this._engaged = engaged;
+  }
+
+  /** Releases browser pointer lock for in-battle UI (e.g. post-death Respawn Chooser) without pausing. */
+  public unlockForUI(): void {
+    this.clearHeldInput();
+    if (document.pointerLockElement === this.canvas) {
+      this._keepEngagedOnUnlock = true;
+      document.exitPointerLock?.();
+    }
   }
 
   public setInputEnabled(enabled: boolean): void {
@@ -543,7 +557,7 @@ export class PlayerController {
     const fovLerp = 1 - Math.exp(-16 * safeDt);
     this.currentFovDeg += (targetFovDeg - this.currentFovDeg) * fovLerp;
     const camera = this.camera.camera!;
-    const far = this.aircraftControls ? Math.max(3200, Math.ceil((this._baseCamPos.y + 2400) / 100) * 100) : 2600;
+    const far = this.aircraftControls ? Math.max(4600, Math.ceil((this._baseCamPos.y + 3800) / 100) * 100) : 3600;
     if (camera.farClip !== far) {
       camera.farClip = far;
       camera.nearClip = Math.max(0.35, Math.min(3.5, far / 5500));

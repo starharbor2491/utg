@@ -22,8 +22,8 @@ export class VehiclePreview {
 
   constructor(private readonly scene: Entity, private readonly assets: LoadedGameAssets,
     private readonly world: World, private readonly pane: HTMLElement, profile: HTMLElement) {
-    this.floor = world.getSafeSpawnPoint(0, 14, [], { x: -120, z: -930 });
-    this.camera.addComponent('camera', { fov: 39, nearClip: 0.15, farClip: 2600 });
+    this.floor = world.getSafeSpawnPoint(0, 14, [], { x: -160, z: -1430 });
+    this.camera.addComponent('camera', { fov: 39, nearClip: 0.45, farClip: 3600 });
     this.camera.camera!.toneMapping = TONEMAP_ACES;
     this.camera.enabled = false;
     scene.addChild(this.camera);

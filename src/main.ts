@@ -231,12 +231,13 @@ async function bootstrap(): Promise<void> {
 
   const scene = app.root;
   const camera = new Entity('player_camera');
-  camera.addComponent('camera', { fov: 58, nearClip: 0.35, farClip: 2600, aspectRatio: window.innerWidth / window.innerHeight });
+  camera.addComponent('camera', { fov: 58, nearClip: 0.55, farClip: 3600, aspectRatio: window.innerWidth / window.innerHeight });
   camera.camera!.toneMapping = TONEMAP_ACES;
   scene.addChild(camera);
 
   let controllerRef: PlayerController | null = null;
   let swapPlayerClassFn: ((cls: VehicleClass) => void) | null = null;
+  let respawnDeployFn: ((cls: VehicleClass) => void) | null = null;
   let setTeamSizeFn: ((size: GameModeSize) => void) | null = null;
   let selfDestructFn: (() => void) | null = null;
   let startRoomFn: ((host: boolean, code: string) => void) | null = null;
@@ -252,6 +253,9 @@ async function bootstrap(): Promise<void> {
     },
     onSelectVehicleClass: (cls) => {
       swapPlayerClassFn?.(cls);
+    },
+    onRespawnDeployClick: (cls) => {
+      respawnDeployFn?.(cls);
     },
     onSelectTeamSize: (size) => {
       setTeamSizeFn?.(size);
@@ -373,6 +377,14 @@ async function bootstrap(): Promise<void> {
     if (!duelActive || duelBattle) return;
     if (room?.host) sendDuelSnapshot();
     else room?.send([9, DUEL_CLASSES.indexOf(cls)], true);
+  };
+  respawnDeployFn = (cls) => {
+    desiredClass = cls;
+    const spawned = match.confirmHumanRespawn(cls);
+    if (spawned) {
+      controller.setEngaged(true);
+      controller.requestLock();
+    }
   };
   const rebuildBotTracking = () => {
     bots.splice(0, bots.length, ...match.tanks.slice(1));
@@ -1118,6 +1130,7 @@ async function bootstrap(): Promise<void> {
   }, 50);
 
   let lastDuelFrame = performance.now();
+  let wasRespawnChooserOpen = false;
   function tick(now: number): void {
     requestAnimationFrame(tick);
 
@@ -1160,8 +1173,13 @@ async function bootstrap(): Promise<void> {
     frameTimes.push(now);
     if (frameTimes.length > 900) frameTimes.splice(0, frameTimes.length - 900);
 
+    const respawnChooserOpen = !match.human.alive && !controller.droneMode && !duelRoster && isDeployed;
+    if (respawnChooserOpen && !wasRespawnChooserOpen) {
+      controller.unlockForUI();
+    }
+    wasRespawnChooserOpen = respawnChooserOpen;
     if (!forceHideBriefing) {
-      hud.setBriefingVisible((duelRoster && !duelBattle) || !controller.pointerLocked);
+      hud.setBriefingVisible((duelRoster && !duelBattle) || (!controller.pointerLocked && !respawnChooserOpen));
     }
 
     const _perfS0 = perfProbe.active ? performance.now() : 0;
@@ -1261,6 +1279,9 @@ async function bootstrap(): Promise<void> {
       hitResultText,
       hitResultIntensity: clamp(hitResultTimer / 1.2, 0, 1),
       deathReason: playerTank.alive ? null : playerTank.lastKillReason,
+      baseHealing: playerTank.inBaseHealing,
+      awaitingRespawnDeploy: match.humanRespawnReady,
+      selectedRespawnClass: match.selectedHumanClass,
       alive: playerTank.alive,
       respawnRemaining: playerTank.respawnTimer,
       speedKmh: playerTank.speed * 3.6,
@@ -1325,7 +1346,7 @@ async function bootstrap(): Promise<void> {
       hud.update(telemetry, dt);
       updateUnitMarkers(vw, vh, dt);
 
-      if (isDeployed && !controller.hasTruePointerLock && !forceHideBriefing) {
+      if (isDeployed && !controller.hasTruePointerLock && !forceHideBriefing && !respawnChooserOpen) {
         lockBannerEl.hidden = false;
         lockBannerEl.textContent = controller.pointerLockBlockedByHost
           ? 'Mouse lock is blocked here · click to open in a browser tab'
@@ -1454,6 +1475,9 @@ async function bootstrap(): Promise<void> {
     selectClassForTest: (cls: VehicleClass) => {
       swapPlayerClassFn?.(cls);
     },
+    confirmRespawnForTest: (cls?: VehicleClass) => match.confirmHumanRespawn(cls),
+    getBaseDomeForTest: (team: 'blue' | 'red') => world.getBaseDome(team),
+    getTerrainNormalForTest: (x: number, z: number) => world.getNormalAt(x, z).toArray(),
     setCameraForTest: (px: number, py: number, pz: number, lx: number, ly: number, lz: number) => {
       cameraOverrideActive = true;
       camera.setPosition(px, py, pz);
@@ -1806,7 +1830,7 @@ async function bootstrap(): Promise<void> {
         for (let i = 0; i < 30; i++) {
           const ang = rng() * Math.PI * 2;
           const rad = 10 + rng() * 35;
-          const bz = i % 2 === 0 ? -920 : 920;
+          const bz = i % 2 === 0 ? -1420 : 1420;
           const x = Math.cos(ang) * rad;
           const z = bz + Math.sin(ang) * rad;
           const depth = world.getWaterDepthAt(x, z);

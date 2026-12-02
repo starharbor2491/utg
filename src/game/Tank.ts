@@ -840,7 +840,9 @@ export class Tank implements TankEntity {
   public flaresLeft = 0;
   public flareCooldown = 0;
   private flareRechargeTimer = 0;
+  private baseFlareRechargeTimer = 0;
   public flareImmuneTimer = 0;
+  public inBaseHealing = false;
   private _replicaMode = false;
   private readonly _repVisualPos = new Vec3();
   private _repVisualInit = false;
@@ -1119,6 +1121,7 @@ export class Tank implements TankEntity {
     const safeDt = Math.min(dt, 0.05);
 
     if (!this.alive) {
+      this.inBaseHealing = false;
       this.respawnTimer = Math.max(0, this.respawnTimer - safeDt);
       if (Math.abs(this.speed) > 0.02) {
         this.speed *= Math.exp(-4.5 * safeDt);
@@ -1195,6 +1198,43 @@ export class Tank implements TankEntity {
     }
 
     this._clock += safeDt;
+
+    // ---- Base Repair & Resupply inside own team's energy dome ----
+    const insideOwnBase = Boolean(world.isInsideBaseDome?.(this.team, this.position));
+    this.inBaseHealing = insideOwnBase;
+    if (insideOwnBase) {
+      if (this.fireT > 0) {
+        this.fireT = 0;
+        this.fireElapsed = 0;
+        this.firePropellant = false;
+        this.extinguisherDone = false;
+        this.cookOffAccum = 0;
+      }
+      this.repairTimers.clear();
+      this.crewOutTimers.clear();
+      let crewChanged = false;
+      for (const rt of this.modules.values()) {
+        if (rt.integrity < rt.maxIntegrity) {
+          const prev = rt.integrity;
+          const rate = rt.crew !== null ? 0.40 : 0.35;
+          rt.integrity = Math.min(rt.maxIntegrity, rt.integrity + rate * safeDt);
+          if (rt.crew !== null && prev <= 0 && rt.integrity > 0) crewChanged = true;
+        }
+      }
+      if (crewChanged) this._recountCrew();
+      if (flareCap > 0 && this.flaresLeft < flareCap) {
+        this.baseFlareRechargeTimer += safeDt;
+        if (this.baseFlareRechargeTimer >= 2.0) {
+          this.baseFlareRechargeTimer -= 2.0;
+          this.flaresLeft = Math.min(flareCap, this.flaresLeft + 1);
+          this.flareRechargeTimer = 0;
+        }
+      } else {
+        this.baseFlareRechargeTimer = 0;
+      }
+    } else {
+      this.baseFlareRechargeTimer = 0;
+    }
 
     // ---- module repairs & crew seat recovery (need >=2 crew, only while not on fire) ----
     const canRecover = this.alive && this.fireT <= 0 && this.crewAlive >= MIN_CREW_ALIVE;
@@ -1670,6 +1710,7 @@ export class Tank implements TankEntity {
       }
     }
     p.addScaled(v, dt);
+    this.enforceEnemyBaseDome(world, true);
     const limit = world.worldHalfSize - 8;
     if (Math.abs(p.x) > limit) { p.x = Math.sign(p.x) * limit; v.x = 0; }
     if (Math.abs(p.z) > limit) { p.z = Math.sign(p.z) * limit; v.z = 0; }
@@ -1870,11 +1911,12 @@ export class Tank implements TankEntity {
 
     p.addScaled(v, dt);
 
-    // Soft-turn / map boundary clamp (keep jets inside playable airspace)
+    this.enforceEnemyBaseDome(world, true);
+    // Soft-turn / map boundary clamp (keep jets inside playable airspace, 1300m ceiling)
     const limit = world.worldHalfSize - 10;
     if (Math.abs(p.x) > limit) { p.x = Math.sign(p.x) * limit; v.x = -Math.sign(p.x) * Math.abs(v.x) * 0.5; }
     if (Math.abs(p.z) > limit) { p.z = Math.sign(p.z) * limit; v.z = -Math.sign(p.z) * Math.abs(v.z) * 0.5; }
-    if (p.y > 420) { p.y = 420; v.y = Math.min(0, v.y); }
+    if (p.y > 1300) { p.y = 1300; v.y = Math.min(0, v.y); }
 
     const nextWater = world.getWaterDepthAt?.(p.x, p.z) ?? 0;
     const floor = world.getHeightAt(p.x, p.z) + nextWater;
@@ -2003,7 +2045,58 @@ export class Tank implements TankEntity {
     setLocalEulerRad(this.rig.hullTiltGroup, this.hullTilt.x, 0, this.hullTilt.z, 'YXZ');
   }
 
+  /** Prevents enemy vehicles & aircraft from entering the opposing team's base energy dome. */
+  private enforceEnemyBaseDome(world: TerrainQuery, isAir: boolean): void {
+    const enemyTeam: Team = this.team === 'blue' ? 'red' : 'blue';
+    const dome = world.getBaseDome?.(enemyTeam);
+    if (!dome) return;
+    const minR = dome.radius + this.stats.collisionRadius + (isAir ? 2.5 : 2.0);
+    const dx = this.position.x - dome.x;
+    const dy = isAir ? Math.max(0, this.position.y - dome.y) : 0;
+    const dz = this.position.z - dome.z;
+    const distSq = dx * dx + dy * dy + dz * dz;
+    if (distSq >= minR * minR) return;
+
+    const dist = Math.sqrt(distSq);
+    let nx: number, ny: number, nz: number;
+    if (dist < 1e-4) {
+      nx = 0;
+      ny = 0;
+      nz = dome.z > 0 ? -1 : 1;
+    } else {
+      const inv = 1 / dist;
+      nx = dx * inv;
+      ny = dy * inv;
+      nz = dz * inv;
+    }
+
+    if (isAir) {
+      this.position.x = dome.x + nx * minR;
+      this.position.y = Math.max(dome.y + ny * minR, world.getHeightAt(this.position.x, this.position.z) + 0.1);
+      this.position.z = dome.z + nz * minR;
+      const vDotN = this.velocity.x * nx + this.velocity.y * ny + this.velocity.z * nz;
+      if (vDotN < 0) {
+        this.velocity.x -= 1.35 * vDotN * nx;
+        this.velocity.y -= 1.35 * vDotN * ny;
+        this.velocity.z -= 1.35 * vDotN * nz;
+      }
+    } else {
+      this.position.x = dome.x + nx * minR;
+      this.position.z = dome.z + nz * minR;
+      const vDotN = this.velocity.x * nx + this.velocity.z * nz;
+      if (vDotN < 0) {
+        this.velocity.x -= 1.25 * vDotN * nx;
+        this.velocity.z -= 1.25 * vDotN * nz;
+      }
+      const fwdDot = Math.sin(this.hullYaw) * nx + Math.cos(this.hullYaw) * nz;
+      if ((this.speed > 0 && fwdDot < -0.15) || (this.speed < 0 && fwdDot > 0.15)) {
+        this.speed *= -0.15;
+      }
+    }
+  }
+
   private resolveCollisions(world: TerrainQuery, allTanks: readonly Tank[]): void {
+    this.enforceEnemyBaseDome(world, false);
     const myR = this.stats.collisionRadius;
     const obstacles = world.getObstacles();
 

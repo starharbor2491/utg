@@ -931,6 +931,63 @@ export class BallisticsManager {
     if (d < this.missProbeMin) this.missProbeMin = d;
   }
 
+  private readonly _domeHitPt = new Vec3();
+  private readonly _domeHitNorm = new Vec3();
+
+  /**
+   * Checks if an enemy projectile fired from outside the opposing team's base dome crosses
+   * into the shield hemisphere. Returns segment hit distance [0..segLen] or Infinity.
+   */
+  private checkEnemyDomeIntercept(
+    shooterTeam: TankEntity['team'] | undefined,
+    originX: number,
+    originY: number,
+    originZ: number,
+    prev: Vec3,
+    dir: Vec3,
+    segLen: number,
+    world: TerrainQuery,
+    outPt: Vec3,
+    outNorm: Vec3
+  ): number {
+    if (!shooterTeam || !world.getBaseDome) return Infinity;
+    const enemyTeam = shooterTeam === 'blue' ? 'red' : 'blue';
+    const dome = world.getBaseDome(enemyTeam);
+    const r = dome.radius;
+
+    // Only intercept shots originating outside the enemy dome (preserves point-blank QA tests inside base)
+    const ox0 = originX - dome.x;
+    const oy0 = Math.max(0, originY - dome.y);
+    const oz0 = originZ - dome.z;
+    const originMargin = r - 1.5;
+    if (ox0 * ox0 + oy0 * oy0 + oz0 * oz0 < originMargin * originMargin) return Infinity;
+
+    const px = prev.x - dome.x;
+    const py = prev.y - dome.y;
+    const pz = prev.z - dome.z;
+    const c = px * px + py * py + pz * pz - r * r;
+
+    // Already inside the dome on this step -> intercept immediately at prev
+    if (c <= 0 && prev.y >= dome.y - 4) {
+      outPt.copy(prev);
+      outNorm.set(px, Math.max(0.05, py), pz).normalize();
+      return 0;
+    }
+
+    const b = px * dir.x + py * dir.y + pz * dir.z;
+    if (b >= 0) return Infinity; // moving away from dome
+    const disc = b * b - c;
+    if (disc < 0) return Infinity;
+    const t = -b - Math.sqrt(disc);
+    if (t < 0 || t > segLen) return Infinity;
+    const hitY = prev.y + dir.y * t;
+    if (hitY < dome.y - 4) return Infinity;
+
+    outPt.set(prev.x + dir.x * t, hitY, prev.z + dir.z * t);
+    outNorm.set(outPt.x - dome.x, Math.max(0.05, hitY - dome.y), outPt.z - dome.z).normalize();
+    return t;
+  }
+
   public update(
     dt: number,
     world: TerrainQuery,
@@ -1063,6 +1120,16 @@ export class BallisticsManager {
       }
 
       const worldDist = worldHit ? worldHit.distance : Infinity;
+      const domeDist = this.checkEnemyDomeIntercept(
+        s.shooter?.team, s.originX, s.originY, s.originZ,
+        this._prevPos, this._segDir, segLen, world, this._domeHitPt, this._domeHitNorm
+      );
+      if (domeDist < Math.min(bestTankDist, worldDist, waterDist, proxAirburstDist) && domeDist <= segLen) {
+        s.active = false;
+        this.effects.spawnSparkImpact(this._domeHitPt, this._domeHitNorm, true);
+        this.effects.spawnSparkImpact(this._domeHitPt, this._domeHitNorm, true);
+        continue;
+      }
       const impactIsWater = waterDist <= worldDist;
       if (this.hitDrone?.(s.shooter?.team, this._prevPos, this._segDir, Math.min(segLen, bestTankDist, worldDist, waterDist), s.directDamage)) {
         s.active = false;
@@ -1278,6 +1345,15 @@ export class BallisticsManager {
             mgWaterY = lvl;
           }
         }
+      }
+      const mgDomeDist = this.checkEnemyDomeIntercept(
+        m.shooter?.team, m.originX, m.originY, m.originZ,
+        this._prevPos, this._segDir, segLen, world, this._domeHitPt, this._domeHitNorm
+      );
+      if (mgDomeDist < Math.min(bestTankDist, worldDist, mgWaterDist, mgProxDist) && mgDomeDist <= segLen) {
+        m.active = false;
+        this.effects.spawnSparkImpact(this._domeHitPt, this._domeHitNorm, true);
+        continue;
       }
       const mgWaterHit = mgWaterDist <= worldDist && mgWaterDist < Infinity;
       if (this.hitDrone?.(m.shooter?.team, this._prevPos, this._segDir, Math.min(segLen, bestTankDist, worldDist, mgWaterDist), m.directDamage)) {

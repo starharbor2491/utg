@@ -17,8 +17,8 @@ export interface MatchFeedEntry {
 
 const MAX_FEED = 6;
 const FEED_TTL = 8.0;
-const BASE_BLUE = { x: 0, z: -920 };
-const BASE_RED = { x: 0, z: 920 };
+const BASE_BLUE = { x: 0, z: -1420 };
+const BASE_RED = { x: 0, z: 1420 };
 const SPAWN_RADIUS_MIN = 0;
 const SPAWN_RADIUS_MAX = 48;
 
@@ -41,6 +41,10 @@ export class Match {
   readonly feed: MatchFeedEntry[] = [];
   public teamSize: GameModeSize = '6v6';
   public onBotReplaced?: (botIndex: number, tank: Tank) => void;
+  /** When true, a dead human player waits in the Respawn Vehicle Chooser until Deploy is clicked. */
+  public requireRespawnConfirm = true;
+  /** True once the dead human player's respawn countdown has reached 0 and Deploy is ready. */
+  public humanRespawnReady = false;
 
   private readonly scene: Entity;
   private readonly world: TerrainQuery;
@@ -59,19 +63,18 @@ export class Match {
     this.world = world;
 
     // Pre-build player vehicles so switching only swaps tanks[0].
-    const blueYaw = this._yawTowardEnemyBase('blue');
-    const spawn = this._spawnPoint('blue', null);
+    const initialPose = this._spawnPose('blue', 'normal', null);
     this.humanVehicles = {
-      normal: new Tank('you_normal', 'blue', 'normal', assets, spawn, blueYaw, true, 'You'),
-      heavy: new Tank('you_heavy', 'blue', 'heavy', assets, spawn, blueYaw, true, 'You'),
-      ifv: new Tank('you_ifv', 'blue', 'ifv', assets, spawn, blueYaw, true, 'You'),
-      humvee: new Tank('you_humvee', 'blue', 'humvee', assets, spawn, blueYaw, true, 'You'),
-      rocket: new Tank('you_rocket', 'blue', 'rocket', assets, spawn, blueYaw, true, 'You'),
-      support: new Tank('you_support', 'blue', 'support', assets, spawn, blueYaw, true, 'You'),
-      aa: new Tank('you_aa', 'blue', 'aa', assets, spawn, blueYaw, true, 'You'),
-      littlebird: new Tank('you_littlebird', 'blue', 'littlebird', assets, spawn, blueYaw, true, 'You'),
-      apache: new Tank('you_apache', 'blue', 'apache', assets, spawn, blueYaw, true, 'You'),
-      f22: new Tank('you_f22', 'blue', 'f22', assets, spawn, blueYaw, true, 'You'),
+      normal: new Tank('you_normal', 'blue', 'normal', assets, initialPose.pos, initialPose.yaw, true, 'You'),
+      heavy: new Tank('you_heavy', 'blue', 'heavy', assets, initialPose.pos, initialPose.yaw, true, 'You'),
+      ifv: new Tank('you_ifv', 'blue', 'ifv', assets, initialPose.pos, initialPose.yaw, true, 'You'),
+      humvee: new Tank('you_humvee', 'blue', 'humvee', assets, initialPose.pos, initialPose.yaw, true, 'You'),
+      rocket: new Tank('you_rocket', 'blue', 'rocket', assets, initialPose.pos, initialPose.yaw, true, 'You'),
+      support: new Tank('you_support', 'blue', 'support', assets, initialPose.pos, initialPose.yaw, true, 'You'),
+      aa: new Tank('you_aa', 'blue', 'aa', assets, initialPose.pos, initialPose.yaw, true, 'You'),
+      littlebird: new Tank('you_littlebird', 'blue', 'littlebird', assets, initialPose.pos, initialPose.yaw, true, 'You'),
+      apache: new Tank('you_apache', 'blue', 'apache', assets, initialPose.pos, initialPose.yaw, true, 'You'),
+      f22: new Tank('you_f22', 'blue', 'f22', assets, initialPose.pos, initialPose.yaw, true, 'You'),
     };
 
     this.tanks.push(this.humanVehicles.normal);
@@ -80,9 +83,14 @@ export class Match {
     this._spawnFreePlayBots(this.teamSize);
   }
 
+  public get selectedHumanClass(): VehicleClass {
+    return this.pendingClass ?? this.humanClass;
+  }
+
   public setTeamSize(size: GameModeSize): void {
     if (this.duelVehicles) return;
     this.teamSize = size;
+    this.humanRespawnReady = false;
     // Remove existing bots (keep human at tanks[0])
     for (let i = 1; i < this.tanks.length; i++) {
       this.scene.removeChild(this.tanks[i].root);
@@ -90,13 +98,13 @@ export class Match {
     this.tanks.length = 1;
     this.score.blue = this.score.red = 0;
     this.feed.length = 0;
-    const sp = this._spawnPoint('blue', null);
-    const yaw = this._yawTowardEnemyBase('blue');
-    if (this.pendingClass !== null && this.pendingClass !== this.humanClass) {
-      this._swapHumanVehicle(this.pendingClass, sp, yaw);
+    const nextCls = this.pendingClass ?? this.humanClass;
+    const pose = this._spawnPose('blue', nextCls, null);
+    if (nextCls !== this.humanClass) {
+      this._swapHumanVehicle(nextCls, pose.pos, pose.yaw);
       this.pendingClass = null;
     } else {
-      this.human.respawnAt(sp, yaw);
+      this.human.respawnAt(pose.pos, pose.yaw);
     }
     this._spawnFreePlayBots(size);
   }
@@ -116,6 +124,7 @@ export class Match {
     this.tanks.length = 0;
     this.score.blue = this.score.red = 0;
     this.feed.length = 0;
+    this.humanRespawnReady = false;
     this.duelVehicles = [new Map(), new Map()];
     this.mountDuelVehicle(0, this.humanClass, localTeam);
     this.mountDuelVehicle(1, 'normal', localTeam === 'blue' ? 'red' : 'blue');
@@ -125,8 +134,11 @@ export class Match {
     const previous = this.tanks[index];
     if (previous?.stats.vehicleClass === cls) return previous;
     const cache = this.duelVehicles![index];
-    const spawn = pos ?? this._spawnPoint(team, null);
-    const facing = yaw ?? this._yawTowardEnemyBase(team);
+    const pose = pos !== undefined && yaw !== undefined
+      ? { pos, yaw }
+      : this._spawnPose(team, cls, null);
+    const spawn = pos ?? pose.pos;
+    const facing = yaw ?? pose.yaw;
     let tank = cache.get(cls);
     if (!tank) {
       tank = index === 0 && team === 'blue' ? this.humanVehicles[cls] :
@@ -141,11 +153,13 @@ export class Match {
   }
 
   public selectDuelClass(index: 0 | 1, cls: VehicleClass): void {
-    const tank = this.tanks[index], base = this.baseCenter(tank.team);
-    const nearBase = tank.alive && Math.hypot(tank.position.x - base.x, tank.position.z - base.z) <= 55 &&
-      (tank.stats.drive !== 'air' || tank.position.y <= this.world.getHeightAt(tank.position.x, tank.position.z) + 0.8);
+    const tank = this.tanks[index];
+    const nearBase = this._isNearBase(tank);
     this.duelPending[index] = nearBase ? null : cls;
-    if (nearBase) this.mountDuelVehicle(index, cls, tank.team, tank.position, tank.hullYaw);
+    if (nearBase) {
+      const pose = this._spawnPose(tank.team, cls, null);
+      this.mountDuelVehicle(index, cls, tank.team, pose.pos, pose.yaw);
+    }
   }
 
   /** Every Tank instance that can ever be killed: current roster + prebuilt human vehicles. */
@@ -165,30 +179,50 @@ export class Match {
     return team === 'blue' ? BASE_BLUE : BASE_RED;
   }
 
+  private _isNearBase(tank: Tank): boolean {
+    if (!tank.alive) return false;
+    if (tank.stats.drive === 'air' && tank.position.y > this.world.getHeightAt(tank.position.x, tank.position.z) + 0.8) {
+      return false;
+    }
+    if (this.world.isInsideBaseDome) {
+      return this.world.isInsideBaseDome(tank.team, tank.position);
+    }
+    const base = this.baseCenter(tank.team);
+    return Math.hypot(tank.position.x - base.x, tank.position.z - base.z) <= 115;
+  }
+
   /**
    * Queues a human vehicle-class change. Applies on the next respawn, or
-   * immediately when the human is alive and within 35m of the blue base.
+   * immediately when the human is alive and inside their own base dome.
    */
   selectHumanClass(cls: VehicleClass): void {
     if (this.duelVehicles) { this.selectDuelClass(0, cls); return; }
     const human = this.human;
-    const base = BASE_BLUE;
-    const nearBase =
-      human.alive &&
-      (human.stats.drive !== 'air' || human.position.y <= this.world.getHeightAt(human.position.x, human.position.z) + 0.8) &&
-      Math.hypot(human.position.x - base.x, human.position.z - base.z) <= 55;
-    if (nearBase) {
+    if (this._isNearBase(human)) {
       if (cls !== this.humanClass) {
         const keepTurret = human.turretRelYaw;
-        const pos = human.position.clone();
-        const yaw = human.hullYaw;
-        this._swapHumanVehicle(cls, pos, yaw);
+        const pose = this._spawnPose(human.team, cls, null);
+        this._swapHumanVehicle(cls, pose.pos, pose.yaw);
         this.human.turretRelYaw = keepTurret;
       }
       this.pendingClass = null;
     } else {
       this.pendingClass = cls;
     }
+  }
+
+  /**
+   * Completes the human player's respawn once the short death countdown has finished.
+   * Spawns the player inside their base in the selected vehicle class.
+   */
+  public confirmHumanRespawn(chosenClass?: VehicleClass): boolean {
+    if (this.duelVehicles) return false;
+    if (chosenClass) this.pendingClass = chosenClass;
+    const human = this.human;
+    if (human.alive || human.respawnTimer > 0.01) return false;
+    this.humanRespawnReady = false;
+    this._respawnTank(human);
+    return true;
   }
 
   /** KO-reason histogram across the match (AMMO DETONATION / FUEL EXPLOSION / CREW KNOCKED OUT / COOK-OFF). */
@@ -216,15 +250,22 @@ export class Match {
 
     for (let i = 0; i < this.tanks.length; i++) {
       const tank = this.tanks[i];
+      if (tank.isHuman && tank.alive) {
+        this.humanRespawnReady = false;
+      }
       if (!tank.alive && tank.respawnTimer <= 0.01) {
         if (this.duelVehicles) {
           const index = i as 0 | 1;
           const cls = this.duelPending[index] ?? tank.stats.vehicleClass;
-          const pos = this._spawnPoint(tank.team, null), yaw = this._yawTowardEnemyBase(tank.team);
-          if (cls === tank.stats.vehicleClass) tank.respawnAt(pos, yaw);
-          else this.mountDuelVehicle(index, cls, tank.team, pos, yaw);
+          const pose = this._spawnPose(tank.team, cls, null);
+          if (cls === tank.stats.vehicleClass) tank.respawnAt(pose.pos, pose.yaw);
+          else this.mountDuelVehicle(index, cls, tank.team, pose.pos, pose.yaw);
           this.duelPending[index] = null;
-        } else this._respawnTank(tank);
+        } else if (tank.isHuman && this.requireRespawnConfirm) {
+          this.humanRespawnReady = true;
+        } else {
+          this._respawnTank(tank);
+        }
       }
     }
 
@@ -243,7 +284,7 @@ export class Match {
     return Math.atan2(target.x - base.x, target.z - base.z);
   }
 
-  private _spawnPoint(team: Team, avoidExtra: readonly Vec3[] | null): Vec3 {
+  private _spawnPose(team: Team, cls: VehicleClass, avoidExtra: readonly Vec3[] | null): { pos: Vec3; yaw: number } {
     this._avoid.length = 0;
     for (const t of this.tanks) {
       if (t.alive) this._avoid.push(t.position);
@@ -251,7 +292,13 @@ export class Match {
     if (avoidExtra) {
       for (const p of avoidExtra) this._avoid.push(p);
     }
-    return this.world.getSafeSpawnPoint(SPAWN_RADIUS_MIN, SPAWN_RADIUS_MAX, this._avoid, this.baseCenter(team));
+    if (this.world.getBaseSpawnPose) {
+      return this.world.getBaseSpawnPose(team, cls, this._avoid);
+    }
+    return {
+      pos: this.world.getSafeSpawnPoint(SPAWN_RADIUS_MIN, SPAWN_RADIUS_MAX, this._avoid, this.baseCenter(team)),
+      yaw: this._yawTowardEnemyBase(team),
+    };
   }
 
   private _spawnTeamBots(
@@ -263,15 +310,14 @@ export class Match {
   ): void {
     for (let i = 0; i < classes.length; i++) {
       const cls = classes[i];
-      const pos = this._spawnPoint(team, null);
-      const yaw = this._yawTowardEnemyBase(team);
+      const pose = this._spawnPose(team, cls, null);
       const bot = new Tank(
         `${team}_bot_${i + 1}`,
         team,
         cls,
         assets,
-        pos,
-        yaw,
+        pose.pos,
+        pose.yaw,
         false,
         `${callsignPrefix} ${callsignStart + i}`
       );
@@ -281,31 +327,33 @@ export class Match {
   }
 
   private _respawnTank(tank: Tank): void {
-    const sp = this._spawnPoint(tank.team, null);
-    const yaw = this._yawTowardEnemyBase(tank.team);
-
     if (tank.isHuman) {
-      if (this.pendingClass !== null && this.pendingClass !== this.humanClass) {
-        this._swapHumanVehicle(this.pendingClass, sp, yaw);
+      const targetCls = this.pendingClass ?? this.humanClass;
+      const pose = this._spawnPose(tank.team, targetCls, null);
+      if (targetCls !== this.humanClass) {
+        this._swapHumanVehicle(targetCls, pose.pos, pose.yaw);
       } else {
-        tank.respawnAt(sp, yaw);
+        tank.respawnAt(pose.pos, pose.yaw);
       }
       this.pendingClass = null;
+      this.humanRespawnReady = false;
       return;
     }
     const idx = this.tanks.indexOf(tank);
     if (idx > 0 && this.teamSize !== '6v6') {
       const nextCls = ALL_BOT_CLASSES[this.botRotationCursor++ % ALL_BOT_CLASSES.length];
       if (nextCls !== tank.stats.vehicleClass) {
+        const pose = this._spawnPose(tank.team, nextCls, null);
         this.scene.removeChild(tank.root);
-        const nextBot = new Tank(tank.id, tank.team, nextCls, this.assets, sp, yaw, false, tank.callsign);
+        const nextBot = new Tank(tank.id, tank.team, nextCls, this.assets, pose.pos, pose.yaw, false, tank.callsign);
         this.scene.addChild(nextBot.root);
         this.tanks[idx] = nextBot;
         this.onBotReplaced?.(idx - 1, nextBot);
         return;
       }
     }
-    tank.respawnAt(sp, yaw);
+    const pose = this._spawnPose(tank.team, tank.stats.vehicleClass, null);
+    tank.respawnAt(pose.pos, pose.yaw);
   }
 
   private _swapHumanVehicle(cls: VehicleClass, pos: Vec3, yaw: number): void {

@@ -52,10 +52,10 @@ function idealOrbitDistForClass(cls: VehicleClass): number {
   return 96;
 }
 
-const ADVANCE_LANES = [-640, -210, 210, 640];
-const MAX_ACQUIRE_RANGE = 680;
-const AIR_AA_ACQUIRE_RANGE = 1150;
-const TARGET_DROP_RANGE = 1200;
+const ADVANCE_LANES = [-1050, -350, 350, 1050];
+const MAX_ACQUIRE_RANGE = 880;
+const AIR_AA_ACQUIRE_RANGE = 1650;
+const TARGET_DROP_RANGE = 1750;
 
 interface BotBrain {
   id: string;
@@ -234,6 +234,14 @@ export class BotAIManager {
           break;
         }
       }
+      // Never pick waypoints inside the enemy base energy dome
+      const enemyDome = world.getBaseDome?.(bot.team === 'blue' ? 'red' : 'blue');
+      if (clear && enemyDome) {
+        const ddx = wx - enemyDome.x;
+        const ddz = wz - enemyDome.z;
+        const domePad = enemyDome.radius + 45;
+        if (ddx * ddx + ddz * ddz < domePad * domePad) clear = false;
+      }
       // Waypoints must be fordable: no deep water, no mound faces too steep to climb
       if (clear) {
         if ((world.getWaterDepthAt?.(wx, wz) ?? 0) > 0.4) clear = false;
@@ -330,6 +338,7 @@ export class BotAIManager {
       const cand = pool[i].t!;
       const dist = pool[i].d;
       let score = dist;
+      if (world.isInsideBaseDome?.(cand.team, cand.position)) score += 650;
       if (this._losClearTo(bot, cand, world)) score -= 60;
       if (isAA && cand.stats.drive === 'air') score -= 180;
       if (cand.id === brain.lastAttackerId && this.clock - brain.lastAttackedAt < 8) {
@@ -489,6 +498,36 @@ export class BotAIManager {
 
     for (let i = 0; i < allTanks.length; i++) {
       checkTankDanger(allTanks[i]);
+    }
+
+    // 2b. Enemy Base Energy Dome Strong Repulsion (never ram the enemy shield!)
+    const enemyDome = world.getBaseDome?.(bot.team === 'blue' ? 'red' : 'blue');
+    if (enemyDome) {
+      const dx = enemyDome.x - ex;
+      const dz = enemyDome.z - ez;
+      const clearance = enemyDome.radius + myR + 14;
+      const look = 52;
+      const maxCheck = clearance + look;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < maxCheck * maxCheck && distSq > 1e-5) {
+        const dist = Math.sqrt(distSq);
+        const invDist = 1 / dist;
+        const dirX = dx * invDist;
+        const dirZ = dz * invDist;
+        const gap = Math.max(0.01, dist - clearance);
+        const prox = Math.max(0, 1 - gap / look);
+        const strength = (0.35 + 1.05 * prox * prox);
+        const sinCone = Math.min(0.98, clearance * invDist);
+        const cosThreshold = Math.sqrt(Math.max(0, 1 - sinCone * sinCone)) * 0.85;
+        for (let k = 0; k < NUM_STEER_RAYS; k++) {
+          const dot = RAY_SIN[k] * dirX + RAY_COS[k] * dirZ;
+          if (dot > cosThreshold) {
+            const coneFactor = (dot - cosThreshold) / Math.max(0.04, 1 - cosThreshold);
+            const d = strength * (0.55 + 0.45 * coneFactor);
+            if (d > this._danger[k]) this._danger[k] = d;
+          }
+        }
+      }
     }
 
     // 3. Battlefield Boundary Avoidance (`worldHalfSize - 22`)
@@ -761,6 +800,19 @@ export class BotAIManager {
             goalZ = brain.advanceZ;
           }
         }
+        // Keep fighter jet goals clear of the enemy base energy dome
+        const enemyDomeJ = world.getBaseDome?.(bot.team === 'blue' ? 'red' : 'blue');
+        if (enemyDomeJ) {
+          const ddx = goalX - enemyDomeJ.x;
+          const ddz = goalZ - enemyDomeJ.z;
+          const d = Math.hypot(ddx, ddz);
+          const safeR = enemyDomeJ.radius + 75;
+          if (d < safeR) {
+            const inv = d > 1 ? 1 / d : 0;
+            goalX = enemyDomeJ.x + (inv ? ddx * inv : 0.7) * safeR;
+            goalZ = enemyDomeJ.z + (inv ? ddz * inv : (enemyDomeJ.z > 0 ? -0.7 : 0.7)) * safeR;
+          }
+        }
         goalX = clamp(goalX, -jetLim, jetLim);
         goalZ = clamp(goalZ, -jetLim, jetLim);
         const gdx = goalX - bot.position.x;
@@ -768,7 +820,7 @@ export class BotAIManager {
         const desiredYaw = Math.atan2(gdx, gdz);
         const yawErr = Math.abs(wrapAnglePi(desiredYaw - bot.hullYaw));
         const hNow = world.getHeightAt(bot.position.x, bot.position.z) + (world.getWaterDepthAt?.(bot.position.x, bot.position.z) ?? 0);
-        const targetAlt = hNow + 82 + brain.seed * 26;
+        const targetAlt = hNow + 120 + brain.seed * 120;
         const altErr = targetAlt - bot.position.y;
         intent.flightYaw = desiredYaw;
         intent.flightAimPitch = clamp(altErr * 0.016, -0.32, 0.42);
@@ -803,6 +855,18 @@ export class BotAIManager {
             this._pickAdvanceWaypoint(brain, bot, world);
             goalX = brain.advanceX;
             goalZ = brain.advanceZ;
+          }
+        }
+        const enemyDomeA = world.getBaseDome?.(bot.team === 'blue' ? 'red' : 'blue');
+        if (enemyDomeA) {
+          const ddx = goalX - enemyDomeA.x;
+          const ddz = goalZ - enemyDomeA.z;
+          const d = Math.hypot(ddx, ddz);
+          const safeR = enemyDomeA.radius + 55;
+          if (d < safeR) {
+            const inv = d > 1 ? 1 / d : 0;
+            goalX = enemyDomeA.x + (inv ? ddx * inv : 0.7) * safeR;
+            goalZ = enemyDomeA.z + (inv ? ddz * inv : (enemyDomeA.z > 0 ? -0.7 : 0.7)) * safeR;
           }
         }
         const airLim = world.worldHalfSize - 55;

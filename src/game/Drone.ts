@@ -148,6 +148,24 @@ export class DroneEntity {
 
   private checkImpact(mgr: DroneManager): boolean {
     const { x, y, z } = this.pos;
+    // Enemy Base Energy Dome shield interception (destroys hostile drones at dome boundary with zero blast inside!)
+    const enemyTeam: Team = this.team === 'blue' ? 'red' : 'blue';
+    const dome = mgr.world.getBaseDome?.(enemyTeam);
+    if (dome) {
+      const dx = x - dome.x;
+      const dy = Math.max(0, y - dome.y);
+      const dz = z - dome.z;
+      const hitR = dome.radius + 0.6;
+      if (dx * dx + dy * dy + dz * dz < hitR * hitR && y >= dome.y - 4) {
+        const dLen = Math.max(0.001, Math.hypot(dx, dy, dz));
+        const nx = dx / dLen;
+        const ny = dy / dLen;
+        const nz = dz / dLen;
+        this.pos.set(dome.x + nx * dome.radius, Math.max(dome.y + 0.2, dome.y + ny * dome.radius), dome.z + nz * dome.radius);
+        mgr.interceptByDome(this, _tmp.set(nx, ny, nz));
+        return true;
+      }
+    }
     const ground = mgr.world.getHeightAt(x, z), depth = mgr.world.getWaterDepthAt(x, z), surface = ground + depth;
     const dir = _motion.sub2(this.pos, this._prevPos), length = dir.length();
     const surfaceDist = y <= surface + 0.12
@@ -327,6 +345,16 @@ export class DroneManager {
       if (!best.isBot && best.team === this.localTeam) this.onGunLost?.(true);
     }
     return true;
+  }
+
+  public interceptByDome(d: DroneEntity, normal: Vec3): void {
+    if (d.phase === 'dead') return;
+    d.phase = 'dead';
+    this.stats.lost++;
+    this.effects.spawnSparkImpact(d.pos, normal, true);
+    this.effects.spawnSparkImpact(d.pos, normal, true);
+    if (d.isBot && d.operator) this.cooldowns.set(d.operator, BOT_COOLDOWN);
+    if (!d.isBot && d.team === this.localTeam && d.kind === 'gun') this.onGunLost?.(true);
   }
 
   public crash(d: DroneEntity, waterLevel?: number): void {

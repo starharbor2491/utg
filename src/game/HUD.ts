@@ -15,6 +15,7 @@ import type {
 export interface HUDCallbacks {
   onEngageClick: () => void;
   onSelectVehicleClass?: (cls: VehicleClass) => void;
+  onRespawnDeployClick?: (cls: VehicleClass) => void;
   onSelectTeamSize?: (size: GameModeSize) => void;
   onSelfDestruct?: () => void;
   onDuelRequest?: (host: boolean, code: string) => void;
@@ -110,7 +111,7 @@ function renderControls(el: HTMLDListElement, kind: GuideKind): void {
   }
   el.replaceChildren(rows);
 }
-const RADAR_RANGE_METERS = 420;
+const RADAR_RANGE_METERS = 560;
 const RADAR_SCOPE_RADIUS = 84;
 
 
@@ -183,6 +184,8 @@ export class HUD {
   private lastMgStr = '';
   private lastMgOverheat = false;
   private lastRespawnVisible = false;
+  private lastBaseHealVisible = false;
+  private respawnSelectedClass: VehicleClass = 'normal';
   private lastVehicleDmgState: 'ok' | 'warn' | 'crit' | 'dead' = 'ok';
 
   // Fullscreen vignette & sniper optic refs
@@ -254,6 +257,9 @@ export class HUD {
   private readonly respawnBannerEl: HTMLDivElement;
   private readonly respawnSecEl: HTMLSpanElement;
   private readonly respawnBarFillEl: HTMLDivElement;
+  private readonly respawnDeployBtnEl: HTMLButtonElement;
+  private readonly respawnVehicleBtns: Map<VehicleClass, HTMLButtonElement>;
+  private readonly baseHealBadgeEl: HTMLDivElement;
 
   // Briefing / loading screen refs
   private readonly briefingBackdropEl: HTMLDivElement;
@@ -377,11 +383,16 @@ export class HUD {
     this.root.appendChild(this.scoreboardEl);
 
     // 9. Respawn Countdown Banner
+    this.baseHealBadgeEl = this.buildBaseHealBadge();
+    this.root.appendChild(this.baseHealBadgeEl);
+
     const respawn = this.buildRespawnBanner();
     this.respawnBannerEl = respawn.banner;
     this.respawnSecEl = respawn.sec;
     this.respawnBarFillEl = respawn.barFill;
     this.respawnReasonEl = respawn.reason;
+    this.respawnDeployBtnEl = respawn.deployBtn;
+    this.respawnVehicleBtns = respawn.vehicleBtns;
     this.root.appendChild(this.respawnBannerEl);
 
     // 10. Briefing / Asset Loading / Pause Overlay
@@ -1265,8 +1276,8 @@ export class HUD {
     ctx.lineTo(cx, cy + rScope);
     ctx.stroke();
 
-    const r100 = 200 * scale;
-    const r200 = 400 * scale;
+    const r100 = 250 * scale;
+    const r200 = 500 * scale;
     ctx.strokeStyle = 'rgba(143, 168, 118, 0.28)';
     ctx.lineWidth = 0.9;
     ctx.beginPath();
@@ -1358,8 +1369,8 @@ export class HUD {
     ctx.fillStyle = '#bfceb0';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('200', cx + r100 * .6, cy + r100 * .8);
-    ctx.fillText('400', cx + r200 * .6, cy + r200 * .8);
+    ctx.fillText('250', cx + r100 * .6, cy + r100 * .8);
+    ctx.fillText('500', cx + r200 * .6, cy + r200 * .8);
 
     // Fixed top lubber triangle at 12 o'clock on bezel
     ctx.fillStyle = '#E8A938';
@@ -1674,6 +1685,14 @@ export class HUD {
     }
   }
 
+  private syncRespawnPickerSelection(): void {
+    for (const [cls, btn] of this.respawnVehicleBtns) {
+      const active = cls === this.respawnSelectedClass;
+      btn.classList.toggle('is-selected', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+  }
+
   private updateRespawnBanner(t: HUDTelemetry): void {
     const showRespawn = !t.alive && !t.fpv && !this.briefingVisible;
     if (showRespawn !== this.lastRespawnVisible) {
@@ -1681,6 +1700,8 @@ export class HUD {
       this.respawnBannerEl.classList.toggle('is-visible', showRespawn);
       if (showRespawn) {
         this.maxObservedRespawn = Math.max(3.0, t.respawnRemaining);
+        this.respawnSelectedClass = t.selectedRespawnClass ?? t.vehicleClass;
+        this.syncRespawnPickerSelection();
       }
     }
 
@@ -1689,13 +1710,30 @@ export class HUD {
       if (rem > this.maxObservedRespawn) {
         this.maxObservedRespawn = rem;
       }
-      this.respawnSecEl.textContent = `Back in ${rem.toFixed(1)} s`;
+      const canDeploy = Boolean(t.awaitingRespawnDeploy || rem <= 0.05);
+      const secText = canDeploy ? 'Ready to deploy' : `Ready in ${rem.toFixed(1)} s`;
+      if (this.respawnSecEl.textContent !== secText) this.respawnSecEl.textContent = secText;
       if (this.respawnReasonEl) {
         const rsn = t.deathReason ?? '';
         if (this.respawnReasonEl.textContent !== rsn) this.respawnReasonEl.textContent = rsn;
       }
-      const progress = clamp01(1 - rem / Math.max(0.1, this.maxObservedRespawn));
+      const progress = canDeploy ? 1 : clamp01(1 - rem / Math.max(0.1, this.maxObservedRespawn));
       this.respawnBarFillEl.style.width = `${(progress * 100).toFixed(1)}%`;
+
+      const wantDisabled = !canDeploy;
+      if (this.respawnDeployBtnEl.disabled !== wantDisabled) {
+        this.respawnDeployBtnEl.disabled = wantDisabled;
+      }
+      const btnText = canDeploy ? 'Deploy' : `Ready in ${rem.toFixed(1)} s`;
+      if (this.respawnDeployBtnEl.textContent !== btnText) {
+        this.respawnDeployBtnEl.textContent = btnText;
+      }
+    }
+
+    const showHeal = Boolean(t.baseHealing && t.alive && !t.fpv && !this.briefingVisible);
+    if (showHeal !== this.lastBaseHealVisible) {
+      this.lastBaseHealVisible = showHeal;
+      this.baseHealBadgeEl.classList.toggle('is-visible', showHeal);
     }
   }
 
@@ -2255,26 +2293,40 @@ export class HUD {
     return wrap;
   }
 
+  private buildBaseHealBadge(): HTMLDivElement {
+    const badge = document.createElement('div');
+    badge.className = 'fcs-base-heal-badge';
+    badge.innerHTML = '<span class="fcs-base-heal-dot"></span><span>BASE REPAIR &amp; RESUPPLY ACTIVE</span>';
+    return badge;
+  }
+
   private buildRespawnBanner(): {
     banner: HTMLDivElement;
     sec: HTMLSpanElement;
     barFill: HTMLDivElement;
     reason: HTMLSpanElement;
+    deployBtn: HTMLButtonElement;
+    vehicleBtns: Map<VehicleClass, HTMLButtonElement>;
   } {
     const banner = document.createElement('div');
     banner.className = 'hud-plate fcs-respawn-banner';
 
+    const header = document.createElement('div');
+    header.className = 'fcs-respawn-head';
+
+    const titleWrap = document.createElement('div');
     const title = document.createElement('div');
     title.className = 'fcs-respawn-title';
     title.textContent = 'Vehicle destroyed';
-
-    const sec = document.createElement('span');
-    sec.className = 'fcs-respawn-sec';
-    sec.textContent = 'Back in 3.0 s';
-
     const reason = document.createElement('span');
     reason.className = 'fcs-respawn-reason';
     reason.textContent = '';
+    titleWrap.append(title, reason);
+
+    const sec = document.createElement('span');
+    sec.className = 'fcs-respawn-sec';
+    sec.textContent = 'Ready in 3.0 s';
+    header.append(titleWrap, sec);
 
     const bar = document.createElement('div');
     bar.className = 'fcs-respawn-bar';
@@ -2282,8 +2334,42 @@ export class HUD {
     barFill.className = 'fcs-respawn-bar-fill';
     bar.appendChild(barFill);
 
-    banner.append(title, reason, sec, bar);
-    return { banner, sec, barFill, reason };
+    const pickLabel = document.createElement('div');
+    pickLabel.className = 'fcs-respawn-pick-label';
+    pickLabel.textContent = 'Choose vehicle for base deployment';
+
+    const grid = document.createElement('div');
+    grid.className = 'fcs-respawn-grid';
+    const vehicleBtns = new Map<VehicleClass, HTMLButtonElement>();
+    for (const v of BRIEFING_VEHICLES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'fcs-respawn-vbtn';
+      btn.dataset.cls = v.id;
+      const drive = TANK_STATS[v.id].drive;
+      const roleTag = drive === 'air' ? 'Air' : drive === 'wheeled' ? 'Wheeled' : 'Tracked';
+      btn.innerHTML = `<span class="fcs-respawn-vname">${v.name}</span><span class="fcs-respawn-vrole">${roleTag}</span>`;
+      btn.addEventListener('click', () => {
+        this.respawnSelectedClass = v.id;
+        this.syncRespawnPickerSelection();
+        this.callbacks.onSelectVehicleClass?.(v.id);
+      });
+      grid.appendChild(btn);
+      vehicleBtns.set(v.id, btn);
+    }
+
+    const deployBtn = document.createElement('button');
+    deployBtn.type = 'button';
+    deployBtn.className = 'fcs-respawn-deploy-btn';
+    deployBtn.disabled = true;
+    deployBtn.textContent = 'Ready in 3.0 s';
+    deployBtn.addEventListener('click', () => {
+      if (deployBtn.disabled) return;
+      this.callbacks.onRespawnDeployClick?.(this.respawnSelectedClass);
+    });
+
+    banner.append(header, bar, pickLabel, grid, deployBtn);
+    return { banner, sec, barFill, reason, deployBtn, vehicleBtns };
   }
 
   private buildBriefingOverlay(): {

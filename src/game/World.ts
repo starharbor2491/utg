@@ -1,12 +1,14 @@
 import { Entity, FOG_EXP2, StandardMaterial } from 'playcanvas';
 import type { LoadedGameAssets } from './AssetLoader';
 import { getApp } from './engine/app';
-import { dodecahedron, Geo, plane } from './engine/geometry';
+import { circle, dodecahedron, Geo, plane } from './engine/geometry';
 import { enableInstanceColor, InstancedMesh } from './engine/instancing';
 import { addShaderHooks, cloneStandardMaterial, standard } from './engine/materials';
 import { clamp, composeMat, decomposeMat, lerp, linearColor, Mat4, negate, Quat, quatFromAxisAngle, quatFromEuler, quatFromUnitVectors, setLocalEulerRad, srgb, Vec3 } from './engine/math';
 import { findByName, group, meshNode } from './engine/scene';
-import type { ObstacleCollider, ObstacleKind, TerrainQuery, WorldRayHit } from './types';
+import { BASE_DOME_RADIUS, BASE_SPAWN_SLOTS_LOCAL, baseRoleForClass, buildBaseComplex } from './models/BaseComplex';
+import { GeoBucket } from './models/GeoBucket';
+import type { BaseDomeInfo, ObstacleCollider, ObstacleKind, Team, TerrainQuery, VehicleClass, WorldRayHit } from './types';
 
 interface LandmarkPad {
   x: number;
@@ -47,35 +49,43 @@ interface MassifDef {
   peak: number;
   seedX: number;
   seedZ: number;
+  /** Flat-top tactical mesa with a graded NE drive-up ramp. */
+  mesa?: boolean;
 }
 
 const PROP_DURABILITY: Record<ObstacleKind, number> = {
   building: 340, station: 260, tower: 210, rock: 95, barrier: 75, tree: 28, crates: 16,
 };
 
-const TERRAIN_SIZE = 2640;
-const TERRAIN_SEGMENTS = 384;
+const TERRAIN_SIZE = 4000;
+const TERRAIN_SEGMENTS = 512;
 const TERRAIN_STRIDE = TERRAIN_SEGMENTS + 1;
 const TERRAIN_HALF = TERRAIN_SIZE * 0.5;
 const TERRAIN_INV_CELL = TERRAIN_SEGMENTS / TERRAIN_SIZE;
 
 const OBS_CELL_SIZE = 64;
-const OBS_GRID_MIN = -1344;
-const OBS_GRID_DIM = 42;
+const OBS_GRID_MIN = -2048;
+const OBS_GRID_DIM = 64;
 const OBS_GRID_MAX = OBS_GRID_MIN + OBS_GRID_DIM * OBS_CELL_SIZE;
 
-const BASE_BLUE_Z = -920;
-const BASE_RED_Z = 920;
+export const BASE_BLUE_Z = -1420;
+export const BASE_RED_Z = 1420;
+
+const HIGHLAND_LAKE = { x: 265, z: -78, radius: 52 };
 
 const INTERIOR_MASSIFS: readonly MassifDef[] = [
-  // Western Alpine Massif (~64m peak)
-  { x: -620, z: -110, rx: 255, rz: 245, peak: 64, seedX: 3.7, seedZ: -2.1 },
-  // Eastern Crag Mountain (~72m peak)
-  { x: 640, z: 140, rx: 265, rz: 255, peak: 72, seedX: -5.2, seedZ: 4.3 },
-  // Northwest Overwatch Peak (~54m peak)
-  { x: -580, z: 640, rx: 220, rz: 212, peak: 54, seedX: 8.1, seedZ: 1.9 },
-  // Southeast Highland Peak (~52m peak)
-  { x: 590, z: -620, rx: 220, rz: 212, peak: 52, seedX: -2.9, seedZ: -7.4 },
+  // 1. Western Alpine Massif (~118m peak)
+  { x: -1040, z: -210, rx: 350, rz: 330, peak: 118, seedX: 3.7, seedZ: -2.1 },
+  // 2. Eastern Crag Range (~128m peak)
+  { x: 1050, z: 230, rx: 360, rz: 340, peak: 128, seedX: -5.2, seedZ: 4.3 },
+  // 3. Northwest Overwatch Peak (~102m peak)
+  { x: -960, z: 1020, rx: 315, rz: 300, peak: 102, seedX: 8.1, seedZ: 1.9 },
+  // 4. Southeast Highland Peak (~98m peak)
+  { x: 960, z: -1020, rx: 315, rz: 300, peak: 98, seedX: -2.9, seedZ: -7.4 },
+  // 5. Southwest Flat-Top Tactical Mesa (~38m plateau with graded NE ramp)
+  { x: -940, z: -980, rx: 280, rz: 270, peak: 38, seedX: 1.4, seedZ: 6.2, mesa: true },
+  // 6. Northeast Fortress Ridge (~94m peak)
+  { x: 950, z: 1000, rx: 310, rz: 295, peak: 94, seedX: -6.4, seedZ: 2.8 },
 ];
 
 interface MoundDef {
@@ -170,7 +180,7 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 }
 
 export class World implements TerrainQuery {
-  public readonly worldHalfSize = 1150;
+  public readonly worldHalfSize = 1750;
   public readonly root = group('battlefield_world');
   public readonly sunLight: Entity;
 
@@ -191,7 +201,13 @@ export class World implements TerrainQuery {
   private heightGridReady = false;
   private grassTimeUniform = { value: 0 };
   private readonly animatedMaterials: StandardMaterial[] = [];
+  private readonly baseRadarDishes: Entity[] = [];
+  private readonly baseDomes: Record<Team, BaseDomeInfo> = {
+    blue: { team: 'blue', x: 0, y: 0, z: BASE_BLUE_Z, radius: BASE_DOME_RADIUS },
+    red: { team: 'red', x: 0, y: 0, z: BASE_RED_Z, radius: BASE_DOME_RADIUS },
+  };
   private elapsedTime = 0;
+  private highlandLakeLevel = 0;
 
   private readonly mounds: MoundDef[] = [];
   private readonly rivers: RiverDef[] = [];
@@ -219,28 +235,35 @@ export class World implements TerrainQuery {
   private lastShadowSnapX = Infinity;
   private lastShadowSnapZ = Infinity;
 
-  /** River definitions before level sampling (levels need heightBeforeRivers). */
+  /** Four winding fordable rivers spanning the 3.5 km alpine valley. */
   private readonly riverProtos: Omit<RiverDef, 'levels'>[] = [
-    // Southern River (~z = -430), meanders ±68 m, half-width 12.2..15.2 m
+    // 1. Far-South River (~z = -760), meanders ±70 m, half-width 13.6..16.8 m
     {
-      z0: -430,
-      ampA: 46, kA: (Math.PI * 2) / 920, phaseA: -2.46,
-      ampB: 22, kB: (Math.PI * 2) / 410, phaseB: 1.9,
-      halfWBase: 13.7, halfWAmp: 1.5, halfWK: (Math.PI * 2) / 540, halfWPhase: 1.1,
+      z0: -760,
+      ampA: 48, kA: (Math.PI * 2) / 1450, phaseA: -2.15,
+      ampB: 22, kB: (Math.PI * 2) / 620, phaseB: 1.4,
+      halfWBase: 15.2, halfWAmp: 1.6, halfWK: (Math.PI * 2) / 740, halfWPhase: 0.9,
     },
-    // Central Valley River (~z = +15), dramatic S-curve meanders ±82 m, half-width 13.2..17.0 m
+    // 2. South-Central River (~z = -240), meanders ±76 m, half-width 14.2..17.6 m
     {
-      z0: 15,
-      ampA: 58, kA: (Math.PI * 2) / 2520, phaseA: Math.PI,
-      ampB: 24, kB: (Math.PI * 2) / 560, phaseB: 0.5,
-      halfWBase: 15.1, halfWAmp: 1.9, halfWK: (Math.PI * 2) / 620, halfWPhase: 2.3,
+      z0: -240,
+      ampA: 52, kA: (Math.PI * 2) / 1820, phaseA: 0.45,
+      ampB: 24, kB: (Math.PI * 2) / 680, phaseB: 2.3,
+      halfWBase: 15.9, halfWAmp: 1.7, halfWK: (Math.PI * 2) / 810, halfWPhase: 2.1,
     },
-    // Northern River (~z = +450), meanders ±65 m, half-width 12.2..15.2 m
+    // 3. North-Central River (~z = +260), dramatic S-curve meanders ±78 m, half-width 14.4..18.0 m
     {
-      z0: 450,
-      ampA: 44, kA: (Math.PI * 2) / 960, phaseA: 2.22,
-      ampB: 21, kB: (Math.PI * 2) / 430, phaseB: 0.7,
-      halfWBase: 13.7, halfWAmp: 1.5, halfWK: (Math.PI * 2) / 580, halfWPhase: 3.7,
+      z0: 260,
+      ampA: 54, kA: (Math.PI * 2) / 1960, phaseA: Math.PI - 0.35,
+      ampB: 24, kB: (Math.PI * 2) / 700, phaseB: 0.65,
+      halfWBase: 16.2, halfWAmp: 1.8, halfWK: (Math.PI * 2) / 860, halfWPhase: 3.2,
+    },
+    // 4. Far-North River (~z = +780), meanders ±68 m, half-width 13.6..16.8 m
+    {
+      z0: 780,
+      ampA: 46, kA: (Math.PI * 2) / 1520, phaseA: 2.35,
+      ampB: 22, kB: (Math.PI * 2) / 640, phaseB: -0.9,
+      halfWBase: 15.2, halfWAmp: 1.6, halfWK: (Math.PI * 2) / 760, halfWPhase: 4.1,
     },
   ];
 
@@ -257,7 +280,7 @@ export class World implements TerrainQuery {
     appScene.ambientLight = srgb('#3f483b');
     appScene.fog.type = FOG_EXP2;
     appScene.fog.color = srgb('#9eb0ba');
-    appScene.fog.density = 0.00046;
+    appScene.fog.density = 0.00024;
 
     this.sunLight = new Entity('afternoon_sun');
     this.sunLight.addComponent('light', {
@@ -274,8 +297,59 @@ export class World implements TerrainQuery {
     this.initRivers();
     this.buildTerrainMesh();
     this.populateBattlefieldProps();
+    this.buildBaseComplexes();
+    this.buildRiverCrossingCauseways();
     this.buildRiverWaterMeshes();
     this.buildInstancedSteppeGrass();
+  }
+
+  public getBaseDome(team: Team): BaseDomeInfo {
+    return this.baseDomes[team];
+  }
+
+  public isInsideBaseDome(team: Team, pos: Vec3): boolean {
+    const dome = this.baseDomes[team];
+    const dx = pos.x - dome.x;
+    const dy = Math.max(0, pos.y - dome.y);
+    const dz = pos.z - dome.z;
+    return dx * dx + dy * dy + dz * dz < dome.radius * dome.radius;
+  }
+
+  public getBaseSpawnPose(
+    team: Team,
+    vehicleClass: VehicleClass,
+    avoidPoints: readonly Vec3[] = []
+  ): { pos: Vec3; yaw: number } {
+    const baseZ = team === 'blue' ? BASE_BLUE_Z : BASE_RED_Z;
+    const yaw = team === 'blue' ? 0 : Math.PI;
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    const slots = BASE_SPAWN_SLOTS_LOCAL[baseRoleForClass(vehicleClass)];
+
+    let bestX = 0;
+    let bestZ = baseZ;
+    let bestMinD = -1;
+    for (let i = 0; i < slots.length; i++) {
+      const [lx, lz] = slots[i];
+      const wx = lx * cosY + lz * sinY;
+      const wz = baseZ - lx * sinY + lz * cosY;
+      let minD = 9999;
+      for (let j = 0; j < avoidPoints.length; j++) {
+        const d = Math.hypot(wx - avoidPoints[j].x, wz - avoidPoints[j].z);
+        if (d < minD) minD = d;
+      }
+      if (minD >= 11) {
+        bestX = wx;
+        bestZ = wz;
+        break;
+      }
+      if (minD > bestMinD) {
+        bestMinD = minD;
+        bestX = wx;
+        bestZ = wz;
+      }
+    }
+    return { pos: new Vec3(bestX, this.getHeightAt(bestX, bestZ), bestZ), yaw };
   }
 
   /** Attenuator in [0, 1]: 0 inside river corridors, 1 well outside them. */
@@ -291,84 +365,124 @@ export class World implements TerrainQuery {
     return mask;
   }
 
-  /** 1 inside base staging circles (r <= 68m) or 140m forward takeoff strips, smoothly fading out. */
+  /** 1 inside base plateaus (r <= 130m) or paved fighter runways, smoothly fading out. */
   private baseAndRunwayFlattenWeight(x: number, z: number): number {
     let w = 0;
     const dBlue = Math.hypot(x, z - BASE_BLUE_Z);
-    if (dBlue < 74) {
-      w = Math.max(w, 1 - smoothstep(46, 74, dBlue));
+    if (dBlue < 176) {
+      w = Math.max(w, 1 - smoothstep(130, 176, dBlue));
     }
     const dRed = Math.hypot(x, z - BASE_RED_Z);
-    if (dRed < 74) {
-      w = Math.max(w, 1 - smoothstep(46, 74, dRed));
+    if (dRed < 176) {
+      w = Math.max(w, 1 - smoothstep(130, 176, dRed));
     }
-    // Clear flat forward takeoff strips extending ~150m toward center from each base
+    // Paved fighter jet runway strips extending cleanly out of each base toward center:
+    // Blue local lx=+68 -> world x=+68, z in [-1495..-1195]; Red rotated PI -> world x=-68, z in [+1195..+1495]
+    const blueRunLat = Math.abs(x - 68);
+    if (blueRunLat < 34 && z >= BASE_BLUE_Z - 105 && z <= BASE_BLUE_Z + 265) {
+      const latW = 1 - smoothstep(18, 34, blueRunLat);
+      const longW = smoothstep(BASE_BLUE_Z - 105, BASE_BLUE_Z - 72, z)
+        * (1 - smoothstep(BASE_BLUE_Z + 225, BASE_BLUE_Z + 265, z));
+      w = Math.max(w, latW * longW);
+    }
+    const redRunLat = Math.abs(x + 68);
+    if (redRunLat < 34 && z <= BASE_RED_Z + 105 && z >= BASE_RED_Z - 265) {
+      const latW = 1 - smoothstep(18, 34, redRunLat);
+      const longW = smoothstep(BASE_RED_Z + 105, BASE_RED_Z + 72, z)
+        * (1 - smoothstep(BASE_RED_Z - 225, BASE_RED_Z - 265, z));
+      w = Math.max(w, latW * longW);
+    }
+    // Smooth central gate approaches extending out along NS highway
     const absX = Math.abs(x);
-    if (absX < 30) {
-      const latW = 1 - smoothstep(15, 30, absX);
-      if (z >= BASE_BLUE_Z - 40 && z <= BASE_BLUE_Z + 185) {
-        const blueStrip = smoothstep(BASE_BLUE_Z - 40, BASE_BLUE_Z - 5, z)
-          * (1 - smoothstep(BASE_BLUE_Z + 140, BASE_BLUE_Z + 185, z));
-        w = Math.max(w, latW * blueStrip);
+    if (absX < 34) {
+      const latW = 1 - smoothstep(18, 34, absX);
+      if (z >= BASE_BLUE_Z - 30 && z <= BASE_BLUE_Z + 210) {
+        const blueGate = smoothstep(BASE_BLUE_Z - 30, BASE_BLUE_Z, z)
+          * (1 - smoothstep(BASE_BLUE_Z + 160, BASE_BLUE_Z + 210, z));
+        w = Math.max(w, latW * blueGate);
       }
-      if (z <= BASE_RED_Z + 40 && z >= BASE_RED_Z - 185) {
-        const redStrip = smoothstep(BASE_RED_Z + 40, BASE_RED_Z + 5, z)
-          * (1 - smoothstep(BASE_RED_Z - 140, BASE_RED_Z - 185, z));
-        w = Math.max(w, latW * redStrip);
+      if (z <= BASE_RED_Z + 30 && z >= BASE_RED_Z - 210) {
+        const redGate = smoothstep(BASE_RED_Z + 30, BASE_RED_Z, z)
+          * (1 - smoothstep(BASE_RED_Z - 160, BASE_RED_Z - 210, z));
+        w = Math.max(w, latW * redGate);
       }
     }
     return w;
   }
 
   private rawSteppeHeight(x: number, z: number): number {
-    // Rolling valley floor & steppe swells (+/- 7.5m) with tactical defilade hollows
-    const macro = fbm(x * 0.0036 + 3.1, z * 0.0036 - 1.7) * 7.2;
-    const mid = fbm(x * 0.0125 - 5.4, z * 0.0125 + 2.8) * 1.95;
+    // Rolling valley floor & steppe swells (+/- 7.8m) with tactical defilade hollows
+    const macro = fbm(x * 0.0028 + 3.1, z * 0.0028 - 1.7) * 7.6;
+    const mid = fbm(x * 0.0105 - 5.4, z * 0.0105 + 2.8) * 1.95;
     let h = macro + mid;
 
     const road = this.getRoadFactorAt(x, z);
-    // Gentle grading along highways and ring roads
-    h *= 1 - road * 0.36;
+    // Smooth flat grading along all highways and ring roads
+    h *= 1 - road * 0.52;
 
-    // Valley pass mask keeps main rivers and canyon highways navigable
-    const riverPass = this.riverValleyMask(x, z, 14, 86);
+    // Explicitly carved, smoothly graded mountain passes & valley corridors so roads and rivers
+    // NEVER hit vertical walls or terrain spikes (n.y >= 0.80 everywhere along corridors!)
+    const riverPass = this.riverValleyMask(x, z, 24, 132);
     const nsCenter = this.nsHighwayCenterX(z);
     const ewCenter = this.ewHighwayCenterZ(x);
-    const roadPass = Math.min(
-      smoothstep(18, 62, Math.abs(x - nsCenter)),
-      smoothstep(18, 62, Math.abs(z - ewCenter))
-    );
-    const massifMask = riverPass * (0.14 + 0.86 * roadPass) * (1 - road * 0.65);
+    const ang = Math.atan2(z, x);
+    const dInner = Math.abs(Math.hypot(x * 0.97, z * 1.03) - 560 + 24 * Math.sin(ang * 3 + 0.5));
+    const dOuter = Math.abs(Math.hypot(x * 1.02, z * 0.98) - 1120 + 34 * Math.sin(ang * 4 - 0.8));
 
-    // 4 Interior Mountain Massifs with sculpted ridged alpine crests and valley passes
+    const roadPass = Math.min(
+      smoothstep(38, 178, Math.abs(x - nsCenter)),
+      smoothstep(38, 178, Math.abs(z - ewCenter)),
+      smoothstep(26, 136, dInner),
+      smoothstep(32, 160, dOuter)
+    );
+    const massifMask = riverPass * roadPass * (1 - road * 0.92);
+
+    // 6 Interior Mountain Massifs & Elevated Tactical Mesas
     for (let i = 0; i < INTERIOR_MASSIFS.length; i++) {
       const m = INTERIOR_MASSIFS[i];
-      const nx = (x - m.x) / m.rx;
-      const nz = (z - m.z) / m.rz;
+      const dx = x - m.x;
+      const dz = z - m.z;
+      const nx = dx / m.rx;
+      const nz = dz / m.rz;
       const r2 = nx * nx + nz * nz;
       if (r2 >= 1) continue;
       const r = Math.sqrt(r2);
-      const peakShape = Math.pow(1 - r, 1.55) * (1 + 0.55 * r);
-      const ridge = ridgedFbm(x * 0.0072 + m.seedX, z * 0.0072 + m.seedZ);
-      const fineRidge = ridgedFbm(x * 0.017 - m.seedZ, z * 0.017 + m.seedX);
-      const spur = 0.44 + 0.82 * ridge + 0.24 * fineRidge;
-      const crag = (valueNoise(x * 0.028 - m.seedZ, z * 0.028 + m.seedX) - 0.35) * 6.5 * (1 - r);
+
+      if (m.mesa) {
+        // SW Flat-Top Tactical Mesa with a wide, smoothly graded NE approach ramp
+        const mesaTop = 1 - smoothstep(0.42, 0.94, r);
+        const rimDetail = (valueNoise(x * 0.018 + m.seedX, z * 0.018 + m.seedZ) - 0.5) * 3.2 * (1 - smoothstep(0.32, 0.52, Math.abs(r - 0.68)));
+        // Graded NE ramp corridor (angle around +PI/4 -> dir (0.707, 0.707))
+        const alongRamp = (dx * 0.7071 + dz * 0.7071) / m.rx;
+        const perpRamp = Math.abs(-dx * 0.7071 + dz * 0.7071);
+        const rampMask = alongRamp > 0.12 ? (1 - smoothstep(26, 56, perpRamp)) * smoothstep(0.12, 0.34, alongRamp) : 0;
+        const rampH = (1 - smoothstep(0.32, 1.0, r)) * m.peak;
+        const mesaH = lerp(mesaTop * m.peak + rimDetail, rampH, rampMask);
+        h += mesaH * massifMask;
+        continue;
+      }
+
+      const peakShape = Math.pow(1 - r, 1.6) * (1 + 0.5 * r);
+      const ridge = ridgedFbm(x * 0.0058 + m.seedX, z * 0.0058 + m.seedZ);
+      const fineRidge = ridgedFbm(x * 0.014 - m.seedZ, z * 0.014 + m.seedX);
+      const spur = 0.45 + 0.80 * ridge + 0.22 * fineRidge;
+      const crag = (valueNoise(x * 0.024 - m.seedZ, z * 0.024 + m.seedX) - 0.35) * 6.0 * (1 - r);
       h += (peakShape * m.peak * spur + crag * peakShape) * massifMask;
     }
 
-    // Alpine Perimeter Mountain Ring (boxDist > 1050 rising toward 1320m, peaks 85-155m)
+    // Towering 360° Alpine Perimeter Mountain Ring (boxDist > 1620 rising toward 2000m, peaks 140-230m)
     const boxDist = Math.max(Math.abs(x), Math.abs(z));
-    if (boxDist > 1050) {
-      const ringT = Math.pow(smoothstep(1050, 1300, boxDist), 1.15);
-      const ridgeA = ridgedFbm(x * 0.0044 + 4.3, z * 0.0044 - 2.7);
-      const ridgeB = ridgedFbm(x * 0.0105 - 6.1, z * 0.0105 + 3.4);
-      const peakAmp = 85 + 72 * clamp(ridgeA * 0.78 + ridgeB * 0.44 - 0.10, 0, 1);
-      // Carve alpine valley exits where the 3 rivers cross the perimeter
-      const exitNotch = this.riverValleyMask(x, z, 18, 108);
-      h += ringT * peakAmp * (0.04 + 0.96 * exitNotch);
+    if (boxDist > 1620) {
+      const ringT = Math.pow(smoothstep(1620, 1985, boxDist), 1.15);
+      const ridgeA = ridgedFbm(x * 0.0036 + 4.3, z * 0.0036 - 2.7);
+      const ridgeB = ridgedFbm(x * 0.0088 - 6.1, z * 0.0088 + 3.4);
+      const peakAmp = 140 + 92 * clamp(ridgeA * 0.78 + ridgeB * 0.44 - 0.08, 0, 1);
+      // Sweeping glacial valley exits where the 4 rivers cross the East/West perimeter
+      const exitNotch = this.riverValleyMask(x, z, 36, 225);
+      h += ringT * peakAmp * (0.05 + 0.95 * exitNotch);
     }
 
-    // Base staging areas (r=68m) + forward takeoff strips (~150m): flat, dry, obstacle-free
+    // Base plateaus (r=130m) + paved fighter runways: flat, dry, graded to y = 0
     const baseW = this.baseAndRunwayFlattenWeight(x, z);
     if (baseW > 0) {
       h = lerp(h, 0.0, baseW);
@@ -409,42 +523,58 @@ export class World implements TerrainQuery {
 
   private initLandmarkPads(): void {
     const padSpecs: Omit<LandmarkPad, 'elevation'>[] = [
-      // 14 Ruined apartment compounds
-      { x: 48, z: 128, innerRadius: 15, outerRadius: 28 },
-      { x: -54, z: -108, innerRadius: 15, outerRadius: 28 },
-      { x: -285, z: -145, innerRadius: 15, outerRadius: 28 },
-      { x: 295, z: 165, innerRadius: 15, outerRadius: 28 },
-      { x: -250, z: 235, innerRadius: 15, outerRadius: 28 },
-      { x: 255, z: -225, innerRadius: 15, outerRadius: 28 },
-      { x: -860, z: 255, innerRadius: 15, outerRadius: 28 },
-      { x: 875, z: -245, innerRadius: 15, outerRadius: 28 },
-      { x: -340, z: -645, innerRadius: 15, outerRadius: 28 },
-      { x: 240, z: -670, innerRadius: 15, outerRadius: 28 },
-      { x: -235, z: 675, innerRadius: 15, outerRadius: 28 },
-      { x: 350, z: 650, innerRadius: 15, outerRadius: 28 },
-      { x: -915, z: -585, innerRadius: 15, outerRadius: 28 },
-      { x: 910, z: 610, innerRadius: 15, outerRadius: 28 },
-      // 4 Fuel station depots
-      { x: 28, z: 285, innerRadius: 15, outerRadius: 28 },
-      { x: -36, z: -265, innerRadius: 15, outerRadius: 28 },
-      { x: -475, z: 290, innerRadius: 15, outerRadius: 28 },
-      { x: 485, z: -285, innerRadius: 15, outerRadius: 28 },
-      // 10 Guard tower checkpoints
-      { x: -118, z: 138, innerRadius: 10, outerRadius: 20 },
-      { x: 122, z: -126, innerRadius: 10, outerRadius: 20 },
-      { x: -44, z: -545, innerRadius: 10, outerRadius: 20 },
-      { x: 46, z: 565, innerRadius: 10, outerRadius: 20 },
-      { x: -425, z: -260, innerRadius: 10, outerRadius: 20 },
-      { x: 435, z: 275, innerRadius: 10, outerRadius: 20 },
-      { x: -690, z: -650, innerRadius: 10, outerRadius: 20 },
-      { x: 700, z: 670, innerRadius: 10, outerRadius: 20 },
-      { x: -865, z: 685, innerRadius: 10, outerRadius: 20 },
-      { x: 875, z: -675, innerRadius: 10, outerRadius: 20 },
+      // 22 Ruined apartment compounds across the 3.5km valley
+      { x: 52, z: 128, innerRadius: 15, outerRadius: 28 },
+      { x: -58, z: -112, innerRadius: 15, outerRadius: 28 },
+      { x: -340, z: -130, innerRadius: 15, outerRadius: 28 },
+      { x: 355, z: 150, innerRadius: 15, outerRadius: 28 },
+      { x: -320, z: 420, innerRadius: 15, outerRadius: 28 },
+      { x: 330, z: -410, innerRadius: 15, outerRadius: 28 },
+      { x: -580, z: 105, innerRadius: 15, outerRadius: 28 },
+      { x: 605, z: -95, innerRadius: 15, outerRadius: 28 },
+      { x: -460, z: -560, innerRadius: 15, outerRadius: 28 },
+      { x: 455, z: -575, innerRadius: 15, outerRadius: 28 },
+      { x: -450, z: 585, innerRadius: 15, outerRadius: 28 },
+      { x: 465, z: 570, innerRadius: 15, outerRadius: 28 },
+      { x: -1140, z: 460, innerRadius: 15, outerRadius: 28 },
+      { x: 1150, z: -440, innerRadius: 15, outerRadius: 28 },
+      { x: -1180, z: -560, innerRadius: 15, outerRadius: 28 },
+      { x: 1190, z: 580, innerRadius: 15, outerRadius: 28 },
+      { x: -340, z: -1040, innerRadius: 15, outerRadius: 28 },
+      { x: 345, z: -1030, innerRadius: 15, outerRadius: 28 },
+      { x: -345, z: 1050, innerRadius: 15, outerRadius: 28 },
+      { x: 350, z: 1040, innerRadius: 15, outerRadius: 28 },
+      { x: -1360, z: -105, innerRadius: 15, outerRadius: 28 },
+      { x: 1370, z: 115, innerRadius: 15, outerRadius: 28 },
+      // 6 Fuel station depots
+      { x: 36, z: 460, innerRadius: 15, outerRadius: 28 },
+      { x: -38, z: -450, innerRadius: 15, outerRadius: 28 },
+      { x: -590, z: 440, innerRadius: 15, outerRadius: 28 },
+      { x: 600, z: -430, innerRadius: 15, outerRadius: 28 },
+      { x: -640, z: -980, innerRadius: 15, outerRadius: 28 },
+      { x: 645, z: 990, innerRadius: 15, outerRadius: 28 },
+      // 14 Guard tower & radar hill outposts
+      { x: -125, z: 138, innerRadius: 10, outerRadius: 20 },
+      { x: 128, z: -132, innerRadius: 10, outerRadius: 20 },
+      { x: -46, z: -640, innerRadius: 10, outerRadius: 20 },
+      { x: 48, z: 655, innerRadius: 10, outerRadius: 20 },
+      { x: -46, z: -1020, innerRadius: 10, outerRadius: 20 },
+      { x: 48, z: 1030, innerRadius: 10, outerRadius: 20 },
+      { x: -560, z: -380, innerRadius: 10, outerRadius: 20 },
+      { x: 570, z: 395, innerRadius: 10, outerRadius: 20 },
+      { x: -1080, z: -520, innerRadius: 10, outerRadius: 20 },
+      { x: 1090, z: 530, innerRadius: 10, outerRadius: 20 },
+      { x: -1100, z: 620, innerRadius: 10, outerRadius: 20 },
+      { x: 1110, z: -610, innerRadius: 10, outerRadius: 20 },
+      { x: -940, z: -980, innerRadius: 12, outerRadius: 22 }, // SW Mesa radar outpost
+      { x: -42, z: 10, innerRadius: 10, outerRadius: 20 },
       // Supply crate depot pads
-      { x: -165, z: -170, innerRadius: 9, outerRadius: 17 },
-      { x: 170, z: 175, innerRadius: 9, outerRadius: 17 },
-      { x: -445, z: -610, innerRadius: 9, outerRadius: 17 },
-      { x: 450, z: 600, innerRadius: 9, outerRadius: 17 },
+      { x: -185, z: -155, innerRadius: 9, outerRadius: 17 },
+      { x: 185, z: 165, innerRadius: 9, outerRadius: 17 },
+      { x: -520, z: -620, innerRadius: 9, outerRadius: 17 },
+      { x: 525, z: 620, innerRadius: 9, outerRadius: 17 },
+      { x: -240, z: -980, innerRadius: 9, outerRadius: 17 },
+      { x: 245, z: 985, innerRadius: 9, outerRadius: 17 },
     ];
 
     for (const p of padSpecs) {
@@ -463,14 +593,22 @@ export class World implements TerrainQuery {
       const cz = this.riverCentreZ(r, x);
       const lat = Math.abs(z - cz);
       const hw = this.riverHalfWidth(r, x);
-      // Bank blend zone ends ~7 m past the waterline; beyond it terrain is untouched
-      if (lat >= hw + 7) continue;
+      // Bank blend zone ends ~7.5 m past the waterline; beyond it terrain is untouched
+      if (lat >= hw + 7.5) continue;
       const level = this.riverLevelAt(r, x);
       const silt = valueNoise(x * 0.11 + 7.7, z * 0.11 - 3.1) - 0.5;
-      // Keep flat fordable riverbed past 0.72*hw (> 6.875m grid cell) so baked triangles match exact depth
-      const shelf = smoothstep(hw * 0.72, hw + 1.9, lat + silt * 0.85);
-      const bed = level + lerp(-1.01 + silt * 0.14, 0.58, shelf);
-      h = lerp(bed, h, smoothstep(hw + 1.6, hw + 7, lat));
+      // Wide flat fordable riverbed past 0.78*hw (> 11.5m > 7.8125m grid cell) so baked triangles match exact depth
+      const shelf = smoothstep(hw * 0.78, hw + 1.85, lat + silt * 0.65);
+      const bed = level + lerp(-1.0 + silt * 0.10, 0.58, shelf);
+      h = lerp(bed, h, smoothstep(hw + 1.6, hw + 7.5, lat));
+    }
+    // Shallow fordable central highland basin lake
+    const lDist = Math.hypot(x - HIGHLAND_LAKE.x, z - HIGHLAND_LAKE.z);
+    if (lDist < HIGHLAND_LAKE.radius + 14) {
+      const silt = valueNoise(x * 0.08 - 3.2, z * 0.08 + 5.1) - 0.5;
+      const shelf = smoothstep(HIGHLAND_LAKE.radius * 0.72, HIGHLAND_LAKE.radius + 1.6, lDist + silt * 1.4);
+      const bed = this.highlandLakeLevel + lerp(-0.92 + silt * 0.12, 0.55, shelf);
+      h = lerp(bed, h, smoothstep(HIGHLAND_LAKE.radius + 1.6, HIGHLAND_LAKE.radius + 14, lDist));
     }
     return h;
   }
@@ -494,13 +632,13 @@ export class World implements TerrainQuery {
     return east * (1 - fz) + south * (1 - fx) + g[i + TERRAIN_STRIDE + 1] * (fx + fz - 1);
   }
 
-  /** Water depth in metres at (x,z); 0 outside river corridors. */
+  /** Water depth in metres at (x,z); 0 outside river corridors and the highland lake. */
   public getWaterDepthAt(x: number, z: number): number {
     const surface = this.riverSurfaceAt(x, z);
     return surface === undefined ? 0 : Math.max(0, surface - this.getHeightAt(x, z));
   }
 
-  /** River surface level at (x,z); 0 when the point is outside every corridor. */
+  /** River/lake surface level at (x,z); 0 when the point is outside water bodies. */
   public getWaterLevelAt(x: number, z: number): number {
     return this.riverSurfaceAt(x, z) ?? 0;
   }
@@ -511,6 +649,10 @@ export class World implements TerrainQuery {
       const lat = Math.abs(z - this.riverCentreZ(r, x));
       if (lat < this.riverHalfWidth(r, x) + 1.6) return this.riverLevelAt(r, x);
     }
+    const ldx = x - HIGHLAND_LAKE.x;
+    const ldz = z - HIGHLAND_LAKE.z;
+    const lr = HIGHLAND_LAKE.radius + 1.4;
+    if (ldx * ldx + ldz * ldz < lr * lr) return this.highlandLakeLevel;
     return undefined;
   }
 
@@ -523,9 +665,9 @@ export class World implements TerrainQuery {
   }
 
   /** River x-extent covered by the level lookup tables. */
-  private static readonly RIVER_X_MIN = -1340;
-  private static readonly RIVER_X_MAX = 1340;
-  private static readonly RIVER_SAMPLE_STEP = 12;
+  private static readonly RIVER_X_MIN = -2020;
+  private static readonly RIVER_X_MAX = 2020;
+  private static readonly RIVER_SAMPLE_STEP = 16;
 
   private riverLevelAt(r: RiverDef, x: number): number {
     const fx = clamp(
@@ -538,63 +680,65 @@ export class World implements TerrainQuery {
     return r.levels[i0] + (r.levels[i0 + 1] - r.levels[i0]) * t;
   }
 
-  /** Deterministic hull-down mounds: 85 cosine domes kept off bases, runways, roads, rivers, pads, and peaks. */
+  /** Deterministic hull-down mounds: 140 cosine domes kept off bases, runways, roads, rivers, lake, pads, and peaks. */
   private initMounds(): void {
-    const rng = mulberry32(0x5eed2026);
+    const rng = mulberry32(0x5eed2027);
     const placed: { x: number; z: number; r: number }[] = [];
 
     const spotOk = (x: number, z: number, r: number): boolean => {
-      if (Math.abs(x) > 1015 || Math.abs(z) > 1015) return false;
-      // Clear of both bases and takeoff strips
-      if (Math.hypot(x, z - BASE_BLUE_Z) < 88 + r * 0.5) return false;
-      if (Math.hypot(x, z - BASE_RED_Z) < 88 + r * 0.5) return false;
-      if (Math.abs(x) < 38 + r * 0.5 && Math.abs(z) > 710 && Math.abs(z) < 980) return false;
+      if (Math.abs(x) > 1580 || Math.abs(z) > 1580) return false;
+      // Clear of both base plateaus & runways
+      if (Math.hypot(x, z - BASE_BLUE_Z) < 160 + r * 0.5) return false;
+      if (Math.hypot(x, z - BASE_RED_Z) < 160 + r * 0.5) return false;
+      if (this.baseAndRunwayFlattenWeight(x, z) > 0.02) return false;
+      // Clear of Highland Lake
+      if (Math.hypot(x - HIGHLAND_LAKE.x, z - HIGHLAND_LAKE.z) < HIGHLAND_LAKE.radius + 18 + r * 0.65) return false;
       // Off roads
-      if (this.getRoadFactorAt(x, z) > 0.15) return false;
-      // Out of river corridors (water + 7 m banks + mound radius margin)
+      if (this.getRoadFactorAt(x, z) > 0.12) return false;
+      // Out of river corridors (water + 8 m banks + mound radius margin)
       for (const rv of this.riverProtos) {
         const lat = Math.abs(z - this.riverCentreZProto(rv, x));
-        if (lat < this.riverHalfWidthProto(rv, x) + 8 + r * 0.65) return false;
+        if (lat < this.riverHalfWidthProto(rv, x) + 9 + r * 0.65) return false;
       }
       // Keep mounds in valleys & gentle foothills rather than sheer mountain peaks
-      if (this.rawSteppeHeight(x, z) > 20) return false;
+      if (this.rawSteppeHeight(x, z) > 22) return false;
       // Clear of landmark pads
       for (const p of this.pads) {
         if (Math.hypot(x - p.x, z - p.z) < p.outerRadius + r * 0.5) return false;
       }
       // Min spacing between mound centres
       for (const q of placed) {
-        if (Math.hypot(x - q.x, z - q.z) < 54) return false;
+        if (Math.hypot(x - q.x, z - q.z) < 58) return false;
       }
       return true;
     };
 
     const tryAdd = (x: number, z: number, r: number, h: number): void => {
-      if (this.mounds.length >= 85 || !spotOk(x, z, r)) return;
+      if (this.mounds.length >= 140 || !spotOk(x, z, r)) return;
       this.mounds.push({ x, z, radius: r, height: h });
       placed.push({ x, z, r });
     };
 
-    // River-flank mounds first: hull-down cover beside all 3 crossing reaches
+    // River-flank mounds first: hull-down cover beside all 4 crossing reaches
     let flank = 0;
-    for (let i = 0; i < 650 && flank < 24; i++) {
+    for (let i = 0; i < 1100 && flank < 40; i++) {
       const rv = this.riverProtos[i % this.riverProtos.length];
-      const x = -960 + rng() * 1920;
+      const x = -1520 + rng() * 3040;
       const side = rng() < 0.5 ? -1 : 1;
       const cz = this.riverCentreZProto(rv, x);
       const hw = this.riverHalfWidthProto(rv, x);
-      const z = cz + side * (hw + 18 + rng() * 24);
-      const r = 14 + rng() * 12;
+      const z = cz + side * (hw + 20 + rng() * 28);
+      const r = 14 + rng() * 14;
       const before = this.mounds.length;
       tryAdd(x, z, r, 3.0 + rng() * 3.8);
       if (this.mounds.length > before) flank++;
     }
 
-    // Remaining mounds scattered across the valleys and passes
-    for (let i = 0; i < 2600 && this.mounds.length < 85; i++) {
-      const x = (rng() * 2 - 1) * 1010;
-      const z = (rng() * 2 - 1) * 1010;
-      const r = 13 + rng() * 24;
+    // Remaining mounds scattered across the valleys and mountain passes
+    for (let i = 0; i < 4200 && this.mounds.length < 140; i++) {
+      const x = (rng() * 2 - 1) * 1560;
+      const z = (rng() * 2 - 1) * 1560;
+      const r = 13 + rng() * 25;
       const h = 2.6 + rng() * 5.8;
       tryAdd(x, z, r, h);
     }
@@ -617,8 +761,8 @@ export class World implements TerrainQuery {
         const x = World.RIVER_X_MIN + i * World.RIVER_SAMPLE_STEP;
         r.levels[i] = this.heightBeforeRivers(x, this.riverCentreZ(r, x));
       }
-      // Two box-blur passes (~±120 m each) -> low-frequency level that tracks valley floor smoothly
-      const radius = 10;
+      // Two box-blur passes (~±144 m each) -> low-frequency level that tracks valley floor smoothly
+      const radius = 9;
       const tmp = new Float32Array(n);
       for (let pass = 0; pass < 2; pass++) {
         for (let i = 0; i < n; i++) {
@@ -636,6 +780,7 @@ export class World implements TerrainQuery {
       }
       this.rivers.push(r);
     }
+    this.highlandLakeLevel = this.heightBeforeRivers(HIGHLAND_LAKE.x, HIGHLAND_LAKE.z) - 0.15;
   }
 
   public getNormalAt(x: number, z: number, out = new Vec3()): Vec3 {
@@ -648,34 +793,36 @@ export class World implements TerrainQuery {
   }
 
   private nsHighwayCenterX(z: number): number {
-    // Straighten smoothly into both bases and takeoff strips
-    const straight = 1 - smoothstep(660, 810, Math.abs(z));
-    return (24 * Math.sin(z * 0.0058) + 9 * Math.cos(z * 0.0145)) * straight;
+    // Straighten smoothly into both military bases and forward gate approaches
+    const straight = 1 - smoothstep(1040, 1240, Math.abs(z));
+    return (28 * Math.sin(z * 0.0044) + 10 * Math.cos(z * 0.0108)) * straight;
   }
 
   private ewHighwayCenterZ(x: number): number {
-    return 12 + 26 * Math.sin(x * 0.0054) + 10 * Math.cos(x * 0.013);
+    return 14 + 28 * Math.sin(x * 0.0042) + 11 * Math.cos(x * 0.0098);
   }
 
   public getRoadFactorAt(x: number, z: number): number {
-    // 1. Primary North-South winding highway (connects Blue and Red bases through center)
+    // 1. Primary North-South winding highway (connects Blue and Red bases, ends cleanly at bases)
     const dNS = Math.abs(x - this.nsHighwayCenterX(z));
-    const roadNS = 1 - smoothstep(4.5, 9.2, dNS);
+    const nsEndFade = 1 - smoothstep(1340, 1420, Math.abs(z));
+    const roadNS = (1 - smoothstep(4.8, 9.6, dNS)) * nsEndFade;
 
-    // 2. East-West canyon highway
+    // 2. East-West canyon highway (terminates cleanly before perimeter alpine walls)
     const dEW = Math.abs(z - this.ewHighwayCenterZ(x));
-    const roadEW = 1 - smoothstep(4.2, 8.8, dEW);
+    const ewEndFade = 1 - smoothstep(1540, 1650, Math.abs(x));
+    const roadEW = (1 - smoothstep(4.5, 9.2, dEW)) * ewEndFade;
 
-    // 3. Inner tactical ring (r ≈ 410m)
+    // 3. Inner tactical ring (r ≈ 560m)
     const ang = Math.atan2(z, x);
     const rInner = Math.hypot(x * 0.97, z * 1.03);
-    const dInner = Math.abs(rInner - 410 + 18 * Math.sin(ang * 3 + 0.5));
-    const roadInner = (1 - smoothstep(3.6, 8.0, dInner)) * 0.9;
+    const dInner = Math.abs(rInner - 560 + 24 * Math.sin(ang * 3 + 0.5));
+    const roadInner = (1 - smoothstep(3.8, 8.4, dInner)) * 0.9;
 
-    // 4. Outer flank loop (r ≈ 790m)
+    // 4. Outer flank canyon loop (r ≈ 1120m)
     const rOuter = Math.hypot(x * 1.02, z * 0.98);
-    const dOuter = Math.abs(rOuter - 790 + 26 * Math.sin(ang * 4 - 0.8));
-    const roadOuter = (1 - smoothstep(3.8, 8.6, dOuter)) * 0.86;
+    const dOuter = Math.abs(rOuter - 1120 + 34 * Math.sin(ang * 4 - 0.8));
+    const roadOuter = (1 - smoothstep(4.0, 9.0, dOuter)) * 0.88;
 
     return Math.max(roadNS, roadEW, roadInner, roadOuter);
   }
@@ -925,9 +1072,9 @@ export class World implements TerrainQuery {
         float cloudN = tNoise(cloudUV) * 0.65 + tNoise(cloudUV * 2.25 + 4.1) * 0.35;
         baseAlbedo *= mix(0.74, 1.06, smoothstep(0.34, 0.68, cloudN));
 
-        // Subtle alpine aerial perspective haze on distant ridges
+        // Subtle alpine aerial perspective haze on distant ridges across the 3.5 km valley
         float camDist = length(view_position - vTerrainWorldPos);
-        float alpineHaze = smoothstep(420.0, 1950.0, camDist) * smoothstep(8.0, 95.0, tY) * 0.26;
+        float alpineHaze = smoothstep(650.0, 3200.0, camDist) * smoothstep(10.0, 120.0, tY) * 0.24;
         dAlbedo = mix(baseAlbedo, vec3(0.56, 0.65, 0.76), alpineHaze);`,
       gloss: `
         float terrainRoughness = mix(0.92, 0.77, vRoadMask);
@@ -945,22 +1092,30 @@ export class World implements TerrainQuery {
   private populateBattlefieldProps(): void {
     const dummy = new Entity();
 
-    // 1. 14 Ruined Apartment Compounds — batched into shared InstancedMeshes!
+    // 1. 22 Ruined Apartment Compounds — batched into shared InstancedMeshes!
     const bldgSpecs: [string, number, number, number][] = [
-      ['bldg_c_east', 48, 128, -0.35],
-      ['bldg_c_west', -54, -108, 2.65],
-      ['bldg_mid_w', -285, -145, 0.92],
-      ['bldg_mid_e', 295, 165, -0.58],
-      ['bldg_mid_nw', -250, 235, 2.15],
-      ['bldg_mid_se', 255, -225, -1.25],
-      ['bldg_far_w', -860, 255, 0.45],
-      ['bldg_far_e', 875, -245, 2.85],
-      ['bldg_s_west', -340, -645, 1.35],
-      ['bldg_s_east', 240, -670, -2.05],
-      ['bldg_n_west', -235, 675, 0.62],
-      ['bldg_n_east', 350, 650, -0.88],
-      ['bldg_w_pass', -915, -585, 1.75],
-      ['bldg_e_pass', 910, 610, -1.45],
+      ['bldg_c_east', 52, 128, -0.35],
+      ['bldg_c_west', -58, -112, 2.65],
+      ['bldg_mid_w', -340, -130, 0.92],
+      ['bldg_mid_e', 355, 150, -0.58],
+      ['bldg_mid_nw', -320, 420, 2.15],
+      ['bldg_mid_se', 330, -410, -1.25],
+      ['bldg_w_ring', -580, 105, 0.45],
+      ['bldg_e_ring', 605, -95, 2.85],
+      ['bldg_s_west', -460, -560, 1.35],
+      ['bldg_s_east', 455, -575, -2.05],
+      ['bldg_n_west', -450, 585, 0.62],
+      ['bldg_n_east', 465, 570, -0.88],
+      ['bldg_far_nw', -1140, 460, 1.15],
+      ['bldg_far_se', 1150, -440, -1.95],
+      ['bldg_far_sw', -1180, -560, 1.75],
+      ['bldg_far_ne', 1190, 580, -1.45],
+      ['bldg_sb_w', -340, -1040, 0.42],
+      ['bldg_sb_e', 345, -1030, -0.68],
+      ['bldg_nb_w', -345, 1050, 2.45],
+      ['bldg_nb_e', 350, 1040, -2.15],
+      ['bldg_w_canyon', -1360, -105, 0.25],
+      ['bldg_e_canyon', 1370, 115, 2.95],
     ];
     const bldgTransforms: Mat4[] = [];
     const bldgColliders: ObstacleCollider[] = [];
@@ -989,12 +1144,14 @@ export class World implements TerrainQuery {
     }
     this.addBatchedStaticModel(this.assets.models.ruined_building, bldgTransforms, true, bldgColliders);
 
-    // 2. 4 Abandoned Fuel Station Depots — batched!
+    // 2. 6 Abandoned Fuel Station Depots — batched!
     const fuelSpecs: [string, number, number, number][] = [
-      ['fuel_north_mid', 28, 285, 0.18],
-      ['fuel_south_mid', -36, -265, -2.92],
-      ['fuel_west_flank', -475, 290, 1.12],
-      ['fuel_east_flank', 485, -285, -1.88],
+      ['fuel_north_mid', 36, 460, 0.18],
+      ['fuel_south_mid', -38, -450, -2.92],
+      ['fuel_west_flank', -590, 440, 1.12],
+      ['fuel_east_flank', 600, -430, -1.88],
+      ['fuel_sw_outpost', -640, -980, 0.65],
+      ['fuel_ne_outpost', 645, 990, -2.45],
     ];
     const fuelTransforms: Mat4[] = [];
     const fuelColliders: ObstacleCollider[] = [];
@@ -1018,18 +1175,22 @@ export class World implements TerrainQuery {
     }
     this.addBatchedStaticModel(this.assets.models.fuel_station, fuelTransforms, true, fuelColliders);
 
-    // 3. 10 Guard Tower Checkpoints (tower bodies + independent destructible barrier gates — both batched!)
+    // 3. 14 Guard Tower & Radar Hill Checkpoints (tower bodies + barrier gates — batched!)
     const towerSpecs: [string, number, number, number][] = [
-      ['tower_c_nw', -118, 138, 0.72],
-      ['tower_c_se', 122, -126, -2.15],
-      ['tower_s_bridge', -44, -545, 0.25],
-      ['tower_n_bridge', 46, 565, 2.95],
-      ['tower_w_canyon', -425, -260, 1.15],
-      ['tower_e_canyon', 435, 275, -0.82],
-      ['tower_sw_flank', -690, -650, 0.55],
-      ['tower_ne_flank', 700, 670, -2.48],
-      ['tower_nw_pass', -865, 685, 1.42],
-      ['tower_se_pass', 875, -675, -1.62],
+      ['tower_c_nw', -125, 138, 0.72],
+      ['tower_c_se', 128, -132, -2.15],
+      ['tower_s_bridge', -46, -640, 0.25],
+      ['tower_n_bridge', 48, 655, 2.95],
+      ['tower_sb_gate', -46, -1020, 0.15],
+      ['tower_nb_gate', 48, 1030, -2.95],
+      ['tower_w_canyon', -560, -380, 1.15],
+      ['tower_e_canyon', 570, 395, -0.82],
+      ['tower_sw_flank', -1080, -520, 0.55],
+      ['tower_ne_flank', 1090, 530, -2.48],
+      ['tower_nw_pass', -1100, 620, 1.42],
+      ['tower_se_pass', 1110, -610, -1.62],
+      ['tower_mesa_top', -940, -980, 0.78],
+      ['tower_center', -42, 10, -0.35],
     ];
     const towerTemplate = this.assets.models.guard_tower;
     const gateTemplate = findByName(towerTemplate, 'barrier_gate');
@@ -1082,34 +1243,42 @@ export class World implements TerrainQuery {
       this.addBatchedStaticModel(gateTemplate, gateTransforms, false, gateColliders);
     }
 
-    // 4. 26 Tactical Hesco Defensive Berm Clusters — batched into ONE InstancedMesh!
+    // 4. 34 Tactical Hesco Defensive Berm Clusters — batched into ONE InstancedMesh!
     const bermClusters: { cx: number; cz: number; yaw: number; count: number }[] = [
       { cx: 18, cz: -72, yaw: 0.14, count: 4 },
       { cx: -22, cz: 94, yaw: -0.42, count: 4 },
-      { cx: 88, cz: 112, yaw: 1.32, count: 3 },
-      { cx: -92, cz: -88, yaw: 0.65, count: 3 },
-      { cx: -8, cz: 235, yaw: 0.08, count: 4 },
-      { cx: 74, cz: -215, yaw: -0.5, count: 3 },
-      { cx: -210, cz: -120, yaw: 0.3, count: 4 },
-      { cx: 215, cz: 135, yaw: -1.2, count: 4 },
-      { cx: -355, cz: -45, yaw: 1.85, count: 3 },
-      { cx: 365, cz: 78, yaw: 0.55, count: 3 },
-      { cx: -75, cz: -330, yaw: -0.88, count: 4 },
-      { cx: 85, cz: 345, yaw: 2.4, count: 4 },
-      { cx: -380, cz: 220, yaw: 0.22, count: 3 },
-      { cx: 390, cz: -210, yaw: -2.55, count: 3 },
-      { cx: -145, cz: -570, yaw: 0.45, count: 4 },
-      { cx: 155, cz: 585, yaw: -0.52, count: 4 },
-      { cx: -485, cz: -560, yaw: 1.1, count: 3 },
-      { cx: 495, cz: 565, yaw: -1.25, count: 3 },
-      { cx: -690, cz: 240, yaw: 0.35, count: 4 },
-      { cx: 705, cz: -235, yaw: 2.75, count: 4 },
-      { cx: -290, cz: -745, yaw: -0.35, count: 3 },
-      { cx: 295, cz: 745, yaw: 0.42, count: 3 },
-      { cx: -790, cz: -550, yaw: 1.65, count: 3 },
-      { cx: 805, cz: 540, yaw: -1.55, count: 3 },
-      { cx: -105, cz: 720, yaw: 0.18, count: 4 },
-      { cx: 105, cz: -720, yaw: -0.18, count: 4 },
+      { cx: 92, cz: 112, yaw: 1.32, count: 3 },
+      { cx: -96, cz: -88, yaw: 0.65, count: 3 },
+      { cx: -14, cz: 365, yaw: 0.08, count: 4 },
+      { cx: 78, cz: -355, yaw: -0.5, count: 3 },
+      { cx: -260, cz: -145, yaw: 0.3, count: 4 },
+      { cx: 265, cz: 155, yaw: -1.2, count: 4 },
+      { cx: -460, cz: -55, yaw: 1.85, count: 3 },
+      { cx: 470, cz: 82, yaw: 0.55, count: 3 },
+      { cx: -95, cz: -520, yaw: -0.88, count: 4 },
+      { cx: 98, cz: 535, yaw: 2.4, count: 4 },
+      { cx: -490, cz: 350, yaw: 0.22, count: 3 },
+      { cx: 500, cz: -340, yaw: -2.55, count: 3 },
+      { cx: -195, cz: -880, yaw: 0.45, count: 4 },
+      { cx: 205, cz: 895, yaw: -0.52, count: 4 },
+      { cx: -640, cz: -610, yaw: 1.1, count: 3 },
+      { cx: 650, cz: 620, yaw: -1.25, count: 3 },
+      { cx: -860, cz: 350, yaw: 0.35, count: 4 },
+      { cx: 875, cz: -340, yaw: 2.75, count: 4 },
+      { cx: -390, cz: -1080, yaw: -0.35, count: 3 },
+      { cx: 395, cz: 1085, yaw: 0.42, count: 3 },
+      { cx: -1150, cz: -660, yaw: 1.65, count: 3 },
+      { cx: 1160, cz: 650, yaw: -1.55, count: 3 },
+      { cx: -125, cz: 1080, yaw: 0.18, count: 4 },
+      { cx: 125, cz: -1080, yaw: -0.18, count: 4 },
+      { cx: -1320, cz: 150, yaw: 0.9, count: 4 },
+      { cx: 1320, cz: -140, yaw: -0.9, count: 4 },
+      { cx: -880, cz: -930, yaw: 0.75, count: 4 },
+      { cx: 880, cz: 930, yaw: -2.35, count: 4 },
+      { cx: -520, cz: 1120, yaw: 0.25, count: 3 },
+      { cx: 520, cz: -1120, yaw: -0.25, count: 3 },
+      { cx: -1280, cz: -950, yaw: 1.25, count: 3 },
+      { cx: 1280, cz: 950, yaw: -1.25, count: 3 },
     ];
     const wallTransforms: Mat4[] = [];
     const wallColliders: ObstacleCollider[] = [];
@@ -1121,7 +1290,8 @@ export class World implements TerrainQuery {
         const offset = (i - (c.count - 1) * 0.5) * 3.05;
         const wx = c.cx + cosY * offset;
         const wz = c.cz - sinY * offset;
-        if (this.getWaterDepthAt(wx, wz) > 0.02 || this.baseAndRunwayFlattenWeight(wx, wz) > 0.1) continue;
+        if (this.getWaterDepthAt(wx, wz) > 0.02 || this.baseAndRunwayFlattenWeight(wx, wz) > 0.05) continue;
+        if (this.getRoadFactorAt(wx, wz) > 0.25) continue;
         const wy = this.getHeightAt(wx, wz) - 0.04;
         dummy.setLocalPosition(wx, wy, wz);
         setLocalEulerRad(dummy, 0, c.yaw, 0);
@@ -1142,29 +1312,34 @@ export class World implements TerrainQuery {
     }
     this.addBatchedStaticModel(this.assets.models.barrier_wall, wallTransforms, false, wallColliders);
 
-    // 5. ~34 Destructible Supply Crate Stacks — batched into ONE InstancedMesh!
+    // 5. ~46 Destructible Supply Crate Stacks — batched into ONE InstancedMesh!
     const crateCoords: [number, number, number][] = [
-      [34, 122, 0.3], [38, 136, 1.1],
-      [-40, -114, -0.4], [-64, -98, 0.8],
-      [40, 278, -0.2], [14, 282, 0.6],
-      [-24, -258, 0.5], [-48, -262, -0.7],
-      [-110, 130, 0.5], [114, -118, -0.7],
-      [-274, -138, 0.2], [284, 158, 1.0],
-      [-240, 226, -0.3], [244, -218, 0.4],
-      [-462, 282, 0.8], [472, -278, -0.9],
-      [-328, -636, 0.25], [228, -662, 1.4],
-      [-224, 666, -0.5], [338, 640, 0.9],
-      [-848, 246, 0.4], [862, -236, -0.6],
-      // 4 Supply depot clusters
-      [-170, -166, 0.4], [-162, -168, 1.2], [-166, -176, 2.1],
-      [166, 170, -0.6], [174, 172, 0.8], [170, 180, 1.9],
-      [-450, -606, 0.5], [-442, -608, 1.6], [-446, -616, 2.4],
-      [446, 596, -0.4], [454, 598, 1.1], [450, 606, 2.0],
+      [38, 122, 0.3], [42, 136, 1.1],
+      [-44, -118, -0.4], [-68, -102, 0.8],
+      [48, 452, -0.2], [22, 456, 0.6],
+      [-26, -442, 0.5], [-50, -446, -0.7],
+      [-115, 130, 0.5], [118, -124, -0.7],
+      [-328, -124, 0.2], [344, 142, 1.0],
+      [-308, 412, -0.3], [318, -402, 0.4],
+      [-578, 432, 0.8], [588, -422, -0.9],
+      [-448, -552, 0.25], [444, -566, 1.4],
+      [-438, 576, -0.5], [452, 562, 0.9],
+      [-1128, 450, 0.4], [1138, -430, -0.6],
+      [-1168, -550, 0.7], [1178, 570, -0.8],
+      [-328, -1032, 0.2], [332, -1022, -0.5],
+      [-332, 1042, 1.1], [338, 1032, -1.2],
+      // 6 Supply depot clusters
+      [-190, -150, 0.4], [-182, -152, 1.2], [-186, -160, 2.1],
+      [182, 160, -0.6], [190, 162, 0.8], [186, 170, 1.9],
+      [-525, -616, 0.5], [-517, -618, 1.6], [-521, -626, 2.4],
+      [521, 616, -0.4], [529, 618, 1.1], [525, 626, 2.0],
+      [-245, -976, 0.3], [-237, -978, 1.5], [-241, -986, 2.2],
+      [241, 981, -0.7], [249, 983, 0.9], [245, 991, 1.8],
     ];
     const crateTransforms: Mat4[] = [];
     const crateColliders: ObstacleCollider[] = [];
     crateCoords.forEach(([cx, cz, yaw], idx) => {
-      if (this.getWaterDepthAt(cx, cz) > 0.02) return;
+      if (this.getWaterDepthAt(cx, cz) > 0.02 || this.baseAndRunwayFlattenWeight(cx, cz) > 0.05) return;
       const cy = this.getHeightAt(cx, cz) - 0.03;
       dummy.setLocalPosition(cx, cy, cz);
       setLocalEulerRad(dummy, 0, yaw, 0);
@@ -1185,16 +1360,16 @@ export class World implements TerrainQuery {
     });
     this.addBatchedStaticModel(this.assets.models.supply_crates, crateTransforms, false, crateColliders);
 
-    // 6. ~320 Deterministic Limestone Boulder Outcrops — batched into TWO InstancedMeshes!
+    // 6. ~460 Deterministic Limestone Boulder Outcrops — batched into TWO InstancedMeshes!
     const largeRockTransforms: Mat4[] = [];
     const medRockTransforms: Mat4[] = [];
     const largeRockColliders: ObstacleCollider[] = [];
     const medRockColliders: ObstacleCollider[] = [];
     let rockIdx = 0;
-    const rockRng = mulberry32(0x5704e);
-    for (let i = 0; i < 620 && rockIdx < 320; i++) {
-      const rx = (rockRng() * 2 - 1) * 1045;
-      const rz = (rockRng() * 2 - 1) * 1045;
+    const rockRng = mulberry32(0x5704f);
+    for (let i = 0; i < 940 && rockIdx < 460; i++) {
+      const rx = (rockRng() * 2 - 1) * 1610;
+      const rz = (rockRng() * 2 - 1) * 1610;
       if (!this.isClearForScatter(rx, rz, 9.0)) continue;
 
       const isLarge = i % 3 !== 0;
@@ -1221,37 +1396,37 @@ export class World implements TerrainQuery {
     this.addBatchedStaticModel(this.assets.models.boulder_large, largeRockTransforms, true, largeRockColliders);
     this.addBatchedStaticModel(this.assets.models.boulder_medium, medRockTransforms, false, medRockColliders);
 
-    // 7. 36 Aspen/Pine Forest Groves (~250 trees) — batched into ONE set of InstancedMeshes
+    // 7. 52 Aspen/Pine Forest Groves (~360 trees) — batched into ONE set of InstancedMeshes
     //    with canopy-only wind sway & leaf subsurface translucency!
-    const treeRng = mulberry32(0x7ee52026);
+    const treeRng = mulberry32(0x7ee52027);
     const treeTransforms: Mat4[] = [];
     const treeColliders: ObstacleCollider[] = [];
     let treeIdx = 0;
-    const clusterCount = 36;
-    for (let c = 0; c < clusterCount && treeIdx < 268; c++) {
+    const clusterCount = 52;
+    for (let c = 0; c < clusterCount && treeIdx < 368; c++) {
       let cx = 0;
       let cz = 0;
       let centreOk = false;
-      for (let attempt = 0; attempt < 70 && !centreOk; attempt++) {
-        cx = (treeRng() * 2 - 1) * 990;
-        cz = (treeRng() * 2 - 1) * 990;
-        if (this.getHeightAt(cx, cz) > 30) continue; // Keep trees below alpine tree line
+      for (let attempt = 0; attempt < 80 && !centreOk; attempt++) {
+        cx = (treeRng() * 2 - 1) * 1560;
+        cz = (treeRng() * 2 - 1) * 1560;
+        if (this.getHeightAt(cx, cz) > 32) continue; // Keep trees below alpine tree line
         centreOk = this.isClearForScatter(cx, cz, 15);
       }
       if (!centreOk) continue;
 
-      const treeCount = 6 + Math.floor(treeRng() * 4); // 6..9 trees per grove (~250 total)
+      const treeCount = 6 + Math.floor(treeRng() * 3); // 6..8 trees per grove (~360 total)
       for (let t = 0; t < treeCount; t++) {
         const ta = treeRng() * Math.PI * 2;
-        const tr = 3.5 + treeRng() * 19;
+        const tr = 3.5 + treeRng() * 20;
         const tx = cx + Math.cos(ta) * tr;
         const tz = cz + Math.sin(ta) * tr;
-        if (Math.abs(tx) > this.worldHalfSize - 24 || Math.abs(tz) > this.worldHalfSize - 24) continue;
-        if (this.baseAndRunwayFlattenWeight(tx, tz) > 0.05) continue;
+        if (Math.abs(tx) > this.worldHalfSize - 28 || Math.abs(tz) > this.worldHalfSize - 28) continue;
+        if (this.baseAndRunwayFlattenWeight(tx, tz) > 0.04) continue;
         if (this.getWaterDepthAt(tx, tz) > 0.02) continue;
-        if (this.getRoadFactorAt(tx, tz) > 0.28) continue;
+        if (this.getRoadFactorAt(tx, tz) > 0.26) continue;
         const tyRaw = this.getHeightAt(tx, tz);
-        if (tyRaw > 33) continue;
+        if (tyRaw > 35) continue;
         const n = this.getNormalAt(tx, tz, this._rayNorm);
         if (n.y < 0.78) continue;
 
@@ -1279,11 +1454,140 @@ export class World implements TerrainQuery {
     this.addBatchedStaticModel(this.assets.models.tree, treeTransforms, true, treeColliders, undefined, true);
   }
 
-  /** Three winding river strips with /shader-max procedural PBR water (no extra render passes). */
+  /** Instantiates both Blue (0, -1420) and Red (0, +1420) Military Base Complexes + Hex Energy Domes. */
+  private buildBaseComplexes(): void {
+    const specs: { team: Team; z: number; yaw: number }[] = [
+      { team: 'blue', z: BASE_BLUE_Z, yaw: 0 },
+      { team: 'red', z: BASE_RED_Z, yaw: Math.PI },
+    ];
+    for (const s of specs) {
+      const y = this.getHeightAt(0, s.z);
+      const base = buildBaseComplex(s.team, 0, y, s.z, s.yaw);
+      this.root.addChild(base.root);
+      this.baseRadarDishes.push(base.radarDish);
+      for (const m of base.animatedMaterials) this.animatedMaterials.push(m);
+      for (const c of base.colliders) this.addObstacle(c);
+    }
+  }
+
+  /** Visual stone/concrete river crossing abutments & ford markers along the main NS highway (keeps rivers fordable!). */
+  private buildRiverCrossingCauseways(): void {
+    const stoneMat = standard({ name: 'ford_stone', color: '#706e68', roughness: 0.92, metalness: 0.03 });
+    const markerMat = standard({ name: 'ford_marker', color: '#d4a42c', roughness: 0.68, metalness: 0.05 });
+    const b = new GeoBucket();
+
+    for (const r of this.rivers) {
+      let cx = this.nsHighwayCenterX(r.z0);
+      let cz = this.riverCentreZ(r, cx);
+      cx = this.nsHighwayCenterX(cz);
+      cz = this.riverCentreZ(r, cx);
+      const hw = this.riverHalfWidth(r, cx);
+      const level = this.riverLevelAt(r, cx);
+      const bankOffset = hw + 3.4;
+
+      for (const sideX of [-9.4, 9.4]) {
+        for (const sideZ of [-bankOffset, bankOffset]) {
+          const ax = cx + sideX;
+          const az = cz + sideZ;
+          const ay = this.getHeightAt(ax, az);
+          b.box(stoneMat, 2.4, 1.5, 5.2, ax, ay + 0.55, az);
+          b.box(markerMat, 0.35, 1.85, 0.35, ax, ay + 1.45, az + (sideZ > 0 ? -2.2 : 2.2));
+        }
+        b.box(stoneMat, 1.15, 0.72, hw * 2.1, cx + sideX, level - 0.12, cz);
+      }
+    }
+
+    const causewayRoot = group('river_crossing_causeways');
+    this.root.addChild(causewayRoot);
+    b.flush(causewayRoot, [], true);
+  }
+
+  /** Four winding river strips + Highland Basin Lake with /shader-max procedural PBR water (no extra render passes). */
   private buildRiverWaterMeshes(): void {
-    const COLS = 420;
+    const COLS = 520;
     const ROWS = 21;
     const STEP = TERRAIN_SIZE / COLS;
+
+    const sharedWaterMat = standard({ roughness: 0.09, metalness: 0.02, envIntensity: 1.25, transparent: true, depthWrite: false, doubleSided: true });
+    sharedWaterMat.setAttribute('aWaterUv', 'ATTR7');
+    sharedWaterMat.setAttribute('aWaterDepth', 'ATTR8');
+    sharedWaterMat.setParameter('uTime', this.grassTimeUniform.value);
+    this.animatedMaterials.push(sharedWaterMat);
+
+    addShaderHooks(sharedWaterMat, {
+      vsDecl: `
+        attribute vec2 aWaterUv;
+        attribute float aWaterDepth;
+        varying vec2 vWaterUv;
+        varying float vWaterDepth;
+        varying vec3 vWaterWorld;`,
+      vsMainEnd: `
+        vWaterUv = aWaterUv;
+        vWaterDepth = aWaterDepth;
+        vWaterWorld = vPositionW;`,
+      psDecl: `
+        uniform float uTime;
+        varying vec2 vWaterUv;
+        varying float vWaterDepth;
+        varying vec3 vWaterWorld;
+        float wFoamVal = 0.0;
+        float wRippleVal = 0.0;
+        float wFresnelVal = 0.02;
+        float wNoVVal = 1.0;
+        vec3 waterWaveGrad(vec2 uv, float t, float detailFade) {
+          vec2 p1 = uv * 0.42 - vec2(t * 1.15, t * 0.14);
+          vec2 p2 = vec2(uv.x * 0.78 - uv.y * 0.62, uv.x * 0.62 + uv.y * 0.78) * 0.68 - vec2(t * 0.72, -t * 0.48);
+          float w1 = sin(p1.x + sin(p1.y * 1.3) * 0.6);
+          float w2 = sin(p2.x * 1.7 + cos(p2.y * 1.4) * 0.5);
+          float w3 = (sin(uv.x * 3.1 - t * 2.8 + uv.y * 1.9) * cos(uv.y * 2.7 + t * 2.1)) * detailFade;
+          float dx = cos(p1.x) * 0.42 + cos(p2.x * 1.7) * 0.65 + cos(uv.x * 3.1 - t * 2.8 + uv.y * 1.9) * 0.55 * detailFade;
+          float dz = cos(p1.y * 1.3) * 0.35 - sin(p2.y * 1.4) * 0.50 - sin(uv.y * 2.7 + t * 2.1) * 0.45 * detailFade;
+          return vec3(dx, dz, w1 * 0.45 + w2 * 0.35 + w3 * 0.25);
+        }`,
+      albedo: `
+        if (vWaterDepth <= 0.0) discard;
+        float wFade = 1.0 - smoothstep(0.18, 0.85, length(fwidth(vWaterUv)));
+        vec3 wGrad = waterWaveGrad(vWaterUv, uTime, wFade);
+        wRippleVal = wGrad.z;
+        vec3 wNorm = normalize(vec3(-wGrad.x * 0.22, 1.0, -wGrad.y * 0.22));
+        vec3 wView = normalize(view_position - vWaterWorld);
+        wNoVVal = clamp(abs(dot(wNorm, wView)), 0.0, 1.0);
+        wFresnelVal = 0.0204 + 0.9796 * pow(1.0 - wNoVVal, 5.0);
+
+        // Beer-Lambert depth absorption: clear olive-amber shallows -> deep emerald-teal channel
+        vec3 absorb = exp(-vec3(2.45, 1.12, 1.36) * max(vWaterDepth, 0.0));
+        vec3 shallowTint = vec3(0.145, 0.122, 0.064);
+        vec3 deepTint = vec3(0.014, 0.058, 0.056);
+        vec3 bodyCol = mix(deepTint, shallowTint, clamp(absorb.g, 0.0, 1.0));
+        bodyCol *= (1.0 + wRippleVal * 0.09);
+
+        // Schlick Fresnel sky reflection + sun specular glint
+        vec3 reflDir = reflect(-wView, wNorm);
+        vec3 skyRefl = mix(vec3(0.46, 0.58, 0.68), vec3(0.16, 0.36, 0.60), clamp(reflDir.y * 1.9 + wRippleVal * 0.18, 0.0, 1.0));
+        vec3 sunDir = normalize(vec3(110.0, 145.0, -85.0));
+        vec3 halfVec = normalize(sunDir + wView);
+        float sunGlint = pow(max(dot(wNorm, halfVec), 0.0), 150.0) * (0.65 + 0.35 * wFade);
+        vec3 waterCol = mix(bodyCol, skyRefl, clamp(wFresnelVal * 0.72, 0.0, 0.84)) + vec3(1.18, 1.08, 0.90) * sunGlint * 1.05;
+
+        // Animated shoreline & mid-channel rapid foam
+        vec2 flow = vWaterUv - vec2(uTime * 1.05, 0.0);
+        float shoreBand = smoothstep(0.015, 0.085, vWaterDepth) * (1.0 - smoothstep(0.095, 0.32, vWaterDepth));
+        float foamFleck = sin(flow.x * 2.1 + wRippleVal * 1.8) * sin(flow.x * 0.85 - flow.y * 3.4);
+        float shoreFoam = shoreBand * smoothstep(0.16, 0.78, foamFleck + wRippleVal * 0.25) * 0.56;
+        float rapidFoam = smoothstep(0.52, 0.92, wRippleVal) * smoothstep(0.12, 0.45, vWaterDepth) * 0.14 * wFade;
+        wFoamVal = clamp(shoreFoam + rapidFoam, 0.0, 0.72);
+        dAlbedo = mix(waterCol, vec3(0.76, 0.80, 0.78), wFoamVal);`,
+      opacity: `
+        #ifdef FORWARD_PASS
+          float wAbsorb = 1.0 - exp(-1.82 * vWaterDepth / max(0.24, wNoVVal));
+          float wBaseAlpha = (1.0 - (1.0 - wAbsorb) * (1.0 - wFresnelVal)) * smoothstep(0.0, 0.11, vWaterDepth);
+          dAlpha = clamp(max(wBaseAlpha, wFoamVal * 0.92), 0.0, 0.98);
+        #else
+          dAlpha = clamp(smoothstep(0.0, 0.11, vWaterDepth), 0.0, 1.0);
+        #endif`,
+      gloss: `
+        dGlossiness = clamp(0.92 - 0.03 * abs(wRippleVal) - wFoamVal * 0.48, 0.20, 0.96);`,
+    });
 
     for (const r of this.rivers) {
       const vertCount = (COLS + 1) * ROWS;
@@ -1322,91 +1626,36 @@ export class World implements TerrainQuery {
       geo.setAttribute('aWaterDepth', depths, 1, 'ATTR8');
       geo.computeNormals();
 
-      const mat = standard({ roughness: 0.09, metalness: 0.02, envIntensity: 1.25, transparent: true, depthWrite: false, doubleSided: true });
-      mat.setAttribute('aWaterUv', 'ATTR7');
-      mat.setAttribute('aWaterDepth', 'ATTR8');
-      mat.setParameter('uTime', this.grassTimeUniform.value);
-      this.animatedMaterials.push(mat);
-
-      addShaderHooks(mat, {
-        vsDecl: `
-          attribute vec2 aWaterUv;
-          attribute float aWaterDepth;
-          varying vec2 vWaterUv;
-          varying float vWaterDepth;
-          varying vec3 vWaterWorld;`,
-        vsMainEnd: `
-          vWaterUv = aWaterUv;
-          vWaterDepth = aWaterDepth;
-          vWaterWorld = vPositionW;`,
-        psDecl: `
-          uniform float uTime;
-          varying vec2 vWaterUv;
-          varying float vWaterDepth;
-          varying vec3 vWaterWorld;
-          float wFoamVal = 0.0;
-          float wRippleVal = 0.0;
-          float wFresnelVal = 0.02;
-          float wNoVVal = 1.0;
-          vec3 waterWaveGrad(vec2 uv, float t, float detailFade) {
-            vec2 p1 = uv * 0.42 - vec2(t * 1.15, t * 0.14);
-            vec2 p2 = vec2(uv.x * 0.78 - uv.y * 0.62, uv.x * 0.62 + uv.y * 0.78) * 0.68 - vec2(t * 0.72, -t * 0.48);
-            float w1 = sin(p1.x + sin(p1.y * 1.3) * 0.6);
-            float w2 = sin(p2.x * 1.7 + cos(p2.y * 1.4) * 0.5);
-            float w3 = (sin(uv.x * 3.1 - t * 2.8 + uv.y * 1.9) * cos(uv.y * 2.7 + t * 2.1)) * detailFade;
-            float dx = cos(p1.x) * 0.42 + cos(p2.x * 1.7) * 0.65 + cos(uv.x * 3.1 - t * 2.8 + uv.y * 1.9) * 0.55 * detailFade;
-            float dz = cos(p1.y * 1.3) * 0.35 - sin(p2.y * 1.4) * 0.50 - sin(uv.y * 2.7 + t * 2.1) * 0.45 * detailFade;
-            return vec3(dx, dz, w1 * 0.45 + w2 * 0.35 + w3 * 0.25);
-          }`,
-        albedo: `
-          if (vWaterDepth <= 0.0) discard;
-          float wFade = 1.0 - smoothstep(0.18, 0.85, length(fwidth(vWaterUv)));
-          vec3 wGrad = waterWaveGrad(vWaterUv, uTime, wFade);
-          wRippleVal = wGrad.z;
-          vec3 wNorm = normalize(vec3(-wGrad.x * 0.22, 1.0, -wGrad.y * 0.22));
-          vec3 wView = normalize(view_position - vWaterWorld);
-          wNoVVal = clamp(abs(dot(wNorm, wView)), 0.0, 1.0);
-          wFresnelVal = 0.0204 + 0.9796 * pow(1.0 - wNoVVal, 5.0);
-
-          // Beer-Lambert depth absorption: clear olive-amber shallows -> deep emerald-teal channel
-          vec3 absorb = exp(-vec3(2.45, 1.12, 1.36) * max(vWaterDepth, 0.0));
-          vec3 shallowTint = vec3(0.145, 0.122, 0.064);
-          vec3 deepTint = vec3(0.014, 0.058, 0.056);
-          vec3 bodyCol = mix(deepTint, shallowTint, clamp(absorb.g, 0.0, 1.0));
-          bodyCol *= (1.0 + wRippleVal * 0.09);
-
-          // Schlick Fresnel sky reflection + sun specular glint
-          vec3 reflDir = reflect(-wView, wNorm);
-          vec3 skyRefl = mix(vec3(0.46, 0.58, 0.68), vec3(0.16, 0.36, 0.60), clamp(reflDir.y * 1.9 + wRippleVal * 0.18, 0.0, 1.0));
-          vec3 sunDir = normalize(vec3(110.0, 145.0, -85.0));
-          vec3 halfVec = normalize(sunDir + wView);
-          float sunGlint = pow(max(dot(wNorm, halfVec), 0.0), 150.0) * (0.65 + 0.35 * wFade);
-          vec3 waterCol = mix(bodyCol, skyRefl, clamp(wFresnelVal * 0.72, 0.0, 0.84)) + vec3(1.18, 1.08, 0.90) * sunGlint * 1.05;
-
-          // Animated shoreline & mid-channel rapid foam
-          vec2 flow = vWaterUv - vec2(uTime * 1.05, 0.0);
-          float shoreBand = smoothstep(0.015, 0.085, vWaterDepth) * (1.0 - smoothstep(0.095, 0.32, vWaterDepth));
-          float foamFleck = sin(flow.x * 2.1 + wRippleVal * 1.8) * sin(flow.x * 0.85 - flow.y * 3.4);
-          float shoreFoam = shoreBand * smoothstep(0.16, 0.78, foamFleck + wRippleVal * 0.25) * 0.56;
-          float rapidFoam = smoothstep(0.52, 0.92, wRippleVal) * smoothstep(0.12, 0.45, vWaterDepth) * 0.14 * wFade;
-          wFoamVal = clamp(shoreFoam + rapidFoam, 0.0, 0.72);
-          dAlbedo = mix(waterCol, vec3(0.76, 0.80, 0.78), wFoamVal);`,
-        opacity: `
-          #ifdef FORWARD_PASS
-            float wAbsorb = 1.0 - exp(-1.82 * vWaterDepth / max(0.24, wNoVVal));
-            float wBaseAlpha = (1.0 - (1.0 - wAbsorb) * (1.0 - wFresnelVal)) * smoothstep(0.0, 0.11, vWaterDepth);
-            dAlpha = clamp(max(wBaseAlpha, wFoamVal * 0.92), 0.0, 0.98);
-          #else
-            dAlpha = clamp(smoothstep(0.0, 0.11, vWaterDepth), 0.0, 1.0);
-          #endif`,
-        gloss: `
-          dGlossiness = clamp(0.92 - 0.03 * abs(wRippleVal) - wFoamVal * 0.48, 0.20, 0.96);`,
-      });
-
-      const mesh = meshNode(geo, mat, this.root, { name: 'river_water', castShadows: false, receiveShadows: true });
+      const mesh = meshNode(geo, sharedWaterMat, this.root, { name: 'river_water', castShadows: false, receiveShadows: true });
       mesh.render!.meshInstances[0].drawOrder = 2;
       mesh.render!.meshInstances[0].cull = false;
     }
+
+    // Shallow Fordable Central Highland Basin Lake
+    const lakeGeo = circle(HIGHLAND_LAKE.radius + 3.5, 44).rotateX(-Math.PI / 2);
+    const lPos = lakeGeo.positions;
+    const lCount = lakeGeo.vertexCount;
+    const lUvs = new Float32Array(lCount * 2);
+    const lDepths = new Float32Array(lCount);
+    for (let i = 0; i < lCount; i++) {
+      const lx = lPos[i * 3];
+      const lz = lPos[i * 3 + 2];
+      const wx = HIGHLAND_LAKE.x + lx;
+      const wz = HIGHLAND_LAKE.z + lz;
+      lPos[i * 3] = wx;
+      lPos[i * 3 + 1] = this.highlandLakeLevel;
+      lPos[i * 3 + 2] = wz;
+      lUvs[i * 2] = wx;
+      lUvs[i * 2 + 1] = wz;
+      const radialFade = 1 - smoothstep(HIGHLAND_LAKE.radius * 0.85, HIGHLAND_LAKE.radius + 3.5, Math.hypot(lx, lz));
+      lDepths[i] = Math.min(this.highlandLakeLevel - this.getHeightAt(wx, wz), 2 * radialFade - 0.015);
+    }
+    lakeGeo.setAttribute('aWaterUv', lUvs, 2, 'ATTR7');
+    lakeGeo.setAttribute('aWaterDepth', lDepths, 1, 'ATTR8');
+    lakeGeo.computeNormals();
+    const lakeMesh = meshNode(lakeGeo, sharedWaterMat, this.root, { name: 'highland_lake_water', castShadows: false, receiveShadows: true });
+    lakeMesh.render!.meshInstances[0].drawOrder = 2;
+    lakeMesh.render!.meshInstances[0].cull = false;
   }
 
   /** Applies height-weighted canopy wind sway & leaf subsurface translucency to foliage materials. */
@@ -1499,11 +1748,11 @@ export class World implements TerrainQuery {
   }
 
   private isClearForScatter(x: number, z: number, clearance: number): boolean {
-    if (Math.abs(x) > this.worldHalfSize - 24 || Math.abs(z) > this.worldHalfSize - 24) return false;
-    // Keep both base staging meadows and forward takeoff strips clear
-    if (Math.hypot(x, z - BASE_BLUE_Z) < 76) return false;
-    if (Math.hypot(x, z - BASE_RED_Z) < 76) return false;
-    if (this.baseAndRunwayFlattenWeight(x, z) > 0.05) return false;
+    if (Math.abs(x) > this.worldHalfSize - 28 || Math.abs(z) > this.worldHalfSize - 28) return false;
+    // Keep both military base plateaus, energy domes, and paved fighter runways 100% clear
+    if (Math.hypot(x, z - BASE_BLUE_Z) < 148) return false;
+    if (Math.hypot(x, z - BASE_RED_Z) < 148) return false;
+    if (this.baseAndRunwayFlattenWeight(x, z) > 0.03) return false;
     // Keep roads clear
     if (this.getRoadFactorAt(x, z) > 0.32) return false;
     // Keep out of the rivers
@@ -1632,6 +1881,7 @@ export class World implements TerrainQuery {
       const gx = x0 + hash2(cx * 12.9898 + i * 0.731, cz * 78.233) * CH;
       const gz = z0 + hash2(cx * 39.346 + i * 1.913, cz * 11.135 + i * 0.377) * CH;
       if (Math.abs(gx) > bound || Math.abs(gz) > bound) continue;
+      if (this.baseAndRunwayFlattenWeight(gx, gz) > 0.15) continue;
       if (this.getRoadFactorAt(gx, gz) > 0.22) continue;
       if (valueNoise(gx * 0.07 + 4.2, gz * 0.07 - 2.9) < 0.34) continue;
       if (this.getWaterDepthAt(gx, gz) > 0.02) continue;
@@ -1723,7 +1973,7 @@ export class World implements TerrainQuery {
           const mx = (cx + 0.5) * CH - focusX;
           const mz = (cz + 0.5) * CH - focusZ;
           if (mx * mx + mz * mz > reachSq) continue;
-          this.grassNeeded.add((cx + 128) * 256 + (cz + 128));
+          this.grassNeeded.add((cx + 256) * 512 + (cz + 256));
         }
       }
       this.grassComputeQueue.length = 0;
@@ -1735,8 +1985,8 @@ export class World implements TerrainQuery {
         const pending: { k: number; d: number }[] = [];
         for (const k of this.grassNeeded) {
           if (this.grassChunks.has(k)) continue;
-          const cx = Math.floor(k / 256) - 128;
-          const cz = (k % 256) - 128;
+          const cx = Math.floor(k / 512) - 256;
+          const cz = (k % 512) - 256;
           const mx = (cx + 0.5) * CH - focusX;
           const mz = (cz + 0.5) * CH - focusZ;
           pending.push({ k, d: mx * mx + mz * mz });
@@ -1750,8 +2000,8 @@ export class World implements TerrainQuery {
 
     if (this.grassComputeQueue.length > 0) {
       const k = this.grassComputeQueue.shift()!;
-      const cx = Math.floor(k / 256) - 128;
-      const cz = (k % 256) - 128;
+      const cx = Math.floor(k / 512) - 256;
+      const cz = (k % 512) - 256;
       this.grassChunks.set(k, this.computeGrassChunk(cx, cz));
       this.grassDirty = true;
     }
@@ -2093,6 +2343,9 @@ export class World implements TerrainQuery {
     for (let i = 0; i < this.animatedMaterials.length; i++) {
       this.animatedMaterials[i].setParameter('uTime', this.elapsedTime);
     }
+    for (let i = 0; i < this.baseRadarDishes.length; i++) {
+      setLocalEulerRad(this.baseRadarDishes[i], 0, this.elapsedTime * 1.15 + i * Math.PI, 0);
+    }
     if (this.grassMat) {
       this.playerPosUniform[0] = shadowFocusPos.x;
       this.playerPosUniform[1] = shadowFocusPos.y;
@@ -2144,7 +2397,7 @@ export class World implements TerrainQuery {
     const out: { x: number; z: number; halfWidth: number }[][] = [];
     for (const r of this.rivers) {
       const line: { x: number; z: number; halfWidth: number }[] = [];
-      for (let x = -1080; x <= 1080; x += 24) {
+      for (let x = -1640; x <= 1640; x += 32) {
         line.push({ x, z: this.riverCentreZ(r, x), halfWidth: this.riverHalfWidth(r, x) });
       }
       out.push(line);

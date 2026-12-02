@@ -75,7 +75,7 @@ try {
   assert.ok(await difference(phone, await pixels()) > 4, 'touch rotates the selected preview in portrait');
   assert.ok(await page.locator('.fcs-briefing-backdrop').isVisible());
   await page.setViewportSize({ width: 1152, height: 720 });
-  await page.evaluate(() => window.__tankQA.teleportForTest(0, -920, 0));
+  await page.evaluate(() => window.__tankQA.teleportForTest(0, -1420, 0));
   await choose('Apache'); await play();
   await guide.getByText('Raise / lower throttle', { exact: true }).waitFor();
   await page.keyboard.press('p'); await choose('Drone Carrier'); await play();
