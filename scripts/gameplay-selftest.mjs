@@ -470,7 +470,7 @@ try {
       for (let i = 0; i < 2; i++) craft.stepKinematics(dt, neutral, flat, []);
       check(craft.rocketsLeft === craft.stats.salvoSize, `${craft.stats.vehicleClass}: full pod when reload ends`);
     }
-    // Verify aircraft explodes on ground impact after lifting off!
+    // Verify aircraft explodes on hard ground impact after lifting off!
     const crashHeli = mkTank('apache', true);
     for (let i = 0; i < 150; i++) crashHeli.stepKinematics(dt, { ...neutral, collectiveAdjust: 1 }, flat, []);
     check(crashHeli.position.y > 5 && crashHeli.alive, 'Apache climbs before crash test');
@@ -480,7 +480,81 @@ try {
         onCrashExplosion: () => { crashExploded = true; },
       });
     }
-    check(!crashHeli.alive && crashExploded, 'Apache explodes on ground contact after takeoff');
+    check(!crashHeli.alive && crashExploded, 'Apache explodes on hard ground impact after takeoff');
+
+    // Verify helicopter safe gentle upright landing survives cleanly!
+    const landHeli = mkTank('apache', true);
+    for (let i = 0; i < 110; i++) landHeli.stepKinematics(dt, { ...neutral, collectiveAdjust: 1 }, flat, []);
+    check(landHeli.position.y > 4 && landHeli.alive, 'Apache climbs before safe landing test');
+    let safeHeliExploded = false;
+    for (let i = 0; i < 1200 && (landHeli.position.y > 0.05 || Math.abs(landHeli.velocity.y) > 0.05); i++) {
+      // Modulate collective to descend gently (~ -2.0 m/s) upright
+      const desCol = landHeli.velocity.y < -2.4 ? 0.52 : landHeli.velocity.y > -1.0 ? 0.25 : 0.38;
+      const adj = Math.sign(desCol - landHeli.flightThrottle);
+      landHeli.stepKinematics(dt, { ...neutral, collectiveAdjust: adj }, flat, [], {
+        onCrashExplosion: () => { safeHeliExploded = true; },
+      });
+    }
+    check(landHeli.alive && !safeHeliExploded && landHeli.position.y <= 0.08,
+      `Apache survives controlled upright landing (y=${landHeli.position.y.toFixed(2)}, vy=${landHeli.velocity.y.toFixed(2)})`);
+
+    // Verify F-22 energy-conserving physics: 0-throttle vertical climb bleeds speed and cannot climb forever!
+    const energyJet = mkTank('f22', true);
+    energyJet.respawnAt(v(0, 260, 0), 0);
+    energyJet.velocity.set(0, 0, 82);
+    energyJet.flightThrottle = 0;
+    // Step once to mark hasLiftedOff = true, then pull nose steeply up at 0% throttle
+    energyJet.stepKinematics(dt, { ...neutral, flightYaw: 0, flightAimPitch: 0, collectiveAdjust: 0 }, flat, []);
+    const jetSpeedStart = energyJet.velocity.length();
+    let sawNegativeVy = false;
+    let minSpdZeroThr = jetSpeedStart;
+    for (let i = 0; i < 420; i++) {
+      energyJet.stepKinematics(dt, { ...neutral, flightYaw: 0, flightAimPitch: 1.25, collectiveAdjust: -1 }, flat, []);
+      if (energyJet.velocity.y < -1) sawNegativeVy = true;
+      if (energyJet.velocity.length() < minSpdZeroThr) minSpdZeroThr = energyJet.velocity.length();
+    }
+    check(energyJet.flightThrottle === 0 && sawNegativeVy && minSpdZeroThr < 35,
+      `F-22 at 0% throttle cannot climb forever (thr=${energyJet.flightThrottle}, minSpd=${minSpdZeroThr.toFixed(1)}, vy=${energyJet.velocity.y.toFixed(1)})`);
+
+    // Verify F-22 full afterburner (100% throttle) climbs strongly!
+    const climbJet = mkTank('f22', true);
+    climbJet.respawnAt(v(0, 180, 0), 0);
+    climbJet.velocity.set(0, 0, 75);
+    climbJet.flightThrottle = 1.0;
+    for (let i = 0; i < 240; i++) {
+      climbJet.stepKinematics(dt, { ...neutral, flightYaw: 0, flightAimPitch: 0.95, collectiveAdjust: 1 }, flat, []);
+    }
+    check(climbJet.alive && climbJet.position.y > 320 && climbJet.velocity.y > 20,
+      `F-22 at 100% throttle climbs strongly (y=${climbJet.position.y.toFixed(1)}, vy=${climbJet.velocity.y.toFixed(1)})`);
+
+    // Verify F-22 safe controlled landing (gear extends, survives touchdown, brakes to a stop!)
+    const landJet = mkTank('f22', true);
+    landJet.respawnAt(v(0, 14, 0), 0);
+    landJet.velocity.set(0, -1.8, 46);
+    landJet.flightThrottle = 0;
+    let jetLandExploded = false;
+    for (let i = 0; i < 600 && landJet.alive; i++) {
+      landJet.stepKinematics(dt, { ...neutral, flightYaw: 0, flightAimPitch: 0.06, collectiveAdjust: -1 }, flat, [], {
+        onCrashExplosion: () => { jetLandExploded = true; },
+      });
+    }
+    const jetGearNode = findByName(landJet.root, 'f22_landing_gear');
+    const gearDeployed = Boolean(jetGearNode && (jetGearNode.enabled || jetGearNode._enabled));
+    check(landJet.alive && !jetLandExploded && landJet.position.y <= 0.1 && landJet.speed < 2 && gearDeployed,
+      `F-22 survives controlled landing and brakes to a stop (alive=${landJet.alive}, y=${landJet.position.y.toFixed(2)}, spd=${landJet.speed.toFixed(1)}, gear=${gearDeployed})`);
+
+    // Verify F-22 nose-dive crash STILL explodes catastrophically!
+    const crashJet = mkTank('f22', true);
+    crashJet.respawnAt(v(0, 60, 0), 0);
+    crashJet.velocity.set(0, -35, 80);
+    crashJet.flightThrottle = 0.8;
+    let jetCrashExploded = false;
+    for (let i = 0; i < 240 && crashJet.alive; i++) {
+      crashJet.stepKinematics(dt, { ...neutral, flightYaw: 0, flightAimPitch: -0.65, collectiveAdjust: 0 }, flat, [], {
+        onCrashExplosion: () => { jetCrashExploded = true; },
+      });
+    }
+    check(!crashJet.alive && jetCrashExploded, 'F-22 explodes on nose-dive crash');
 
     // Verify IFV fires finite muzzle/coax rounds (bug fix regression test)
     const testIfv = mkTank('ifv', true);

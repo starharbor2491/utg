@@ -55,6 +55,7 @@ export interface InstantiatedTankRig {
   tracks?: { side: 'L' | 'R'; advance: (meters: number) => void }[];
   spinRotors?: (dt: number) => void;
   spinGatling?: (dt: number) => void;
+  setGear?: (deployed: boolean) => void;
   hullMeshes: Entity[];
 }
 

@@ -499,6 +499,18 @@ export interface HUDTelemetry {
     onScreen: boolean;
     rangeMeters: number;
   };
+  /** Turret FCS target lock-on ([T]) for turreted ground vehicles. */
+  turretLock?: {
+    targetId: string;
+    label: string;
+    screenX: number;
+    screenY: number;
+    leadScreenX: number;
+    leadScreenY: number;
+    onScreen: boolean;
+    leadOnScreen: boolean;
+    rangeMeters: number;
+  };
   /** Remaining flash timer & kind for center reticle hit confirmation */
   hitMarker: {
     kind: 'none' | 'hit' | 'kill';

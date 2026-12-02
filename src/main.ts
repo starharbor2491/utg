@@ -587,6 +587,8 @@ async function bootstrap(): Promise<void> {
   const commanderAimScreen: ScreenReticlePos = { x: 0, y: 0, visible: true };
   const gunnerBoreScreen = { x: 0, y: 0, visible: true, onTarget: false, rangeMeters: 100 };
   const lockTargetScreen: ScreenReticlePos = { x: 0, y: 0, visible: true };
+  const turretLockScreen: ScreenReticlePos = { x: 0, y: 0, visible: true };
+  const turretLeadScreen: ScreenReticlePos = { x: 0, y: 0, visible: true };
   const _qaAimPoint = new Vec3();
   const _qaAimOrigin = new Vec3();
   const _qaIntent: TankIntent = {
@@ -1212,9 +1214,44 @@ async function bootstrap(): Promise<void> {
     );
     projectWorldToScreen(_boreImpactWorld, camera, vw, vh, gunnerBoreScreen, _projScratch);
     gunnerBoreScreen.rangeMeters = rangeMeters;
+    // Project Tank Turret FCS target lock-on ([T]) box & predicted lead diamond
+    let turretLockTelemetry: HUDTelemetry['turretLock'];
+    const tLock = controller.turretLockTarget;
+    if (tLock && tLock.alive && !controller.droneMode) {
+      tLock.getCenterMassWorld(_projScratch);
+      projectWorldToScreen(_projScratch, camera, vw, vh, turretLockScreen, _markerWorldPos);
+      projectWorldToScreen(controller.turretLockLeadWorld, camera, vw, vh, turretLeadScreen, _markerWorldPos);
+      const tMargin = 40;
+      const onScreen =
+        turretLockScreen.visible &&
+        turretLockScreen.x >= -tMargin &&
+        turretLockScreen.x <= vw + tMargin &&
+        turretLockScreen.y >= -tMargin &&
+        turretLockScreen.y <= vh + tMargin;
+      const leadOnScreen =
+        turretLeadScreen.visible &&
+        turretLeadScreen.x >= -tMargin &&
+        turretLeadScreen.x <= vw + tMargin &&
+        turretLeadScreen.y >= -tMargin &&
+        turretLeadScreen.y <= vh + tMargin;
+      turretLockTelemetry = {
+        targetId: tLock.id,
+        label: tLock.stats.displayName,
+        screenX: turretLockScreen.x,
+        screenY: turretLockScreen.y,
+        leadScreenX: turretLeadScreen.x,
+        leadScreenY: turretLeadScreen.y,
+        onScreen,
+        leadOnScreen,
+        rangeMeters: playerTank.position.distance(tLock.position),
+      };
+    }
+
+    const aimRefX = turretLockTelemetry?.leadOnScreen ? turretLockTelemetry.leadScreenX : commanderAimScreen.x;
+    const aimRefY = turretLockTelemetry?.leadOnScreen ? turretLockTelemetry.leadScreenY : commanderAimScreen.y;
     const reticlePixelGap = Math.hypot(
-      gunnerBoreScreen.x - commanderAimScreen.x,
-      gunnerBoreScreen.y - commanderAimScreen.y
+      gunnerBoreScreen.x - aimRefX,
+      gunnerBoreScreen.y - aimRefY
     );
     gunnerBoreScreen.onTarget = reticlePixelGap < 18 && playerTank.cannonCooldown <= 0.01;
 
@@ -1312,6 +1349,7 @@ async function bootstrap(): Promise<void> {
       commanderAim: commanderAimScreen,
       gunnerBore: gunnerBoreScreen,
       lockOn: lockOnTelemetry,
+      turretLock: turretLockTelemetry,
       kills,
       deaths,
       activeEnemies: activeEnemyCount,
@@ -1883,6 +1921,15 @@ async function bootstrap(): Promise<void> {
       friendlyFireEvents,
       kills,
       deaths,
+      turretLock: controller.turretLockTarget
+        ? {
+            targetId: controller.turretLockTarget.id,
+            label: controller.turretLockTarget.stats.displayName,
+            leadX: Math.round(controller.turretLockLeadWorld.x * 10) / 10,
+            leadY: Math.round(controller.turretLockLeadWorld.y * 10) / 10,
+            leadZ: Math.round(controller.turretLockLeadWorld.z * 10) / 10,
+          }
+        : null,
       tanks: allTanks.map((t) => ({
         id: t.id,
         team: t.team,

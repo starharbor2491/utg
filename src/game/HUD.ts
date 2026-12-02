@@ -81,13 +81,14 @@ const PILOT_KEYS: KeyRows = [['Shift / Ctrl', 'Raise / lower throttle'], ['W / S
 const JET_KEYS: KeyRows = [['W / S', 'Raise / lower throttle'], ['Mouse', 'Steer / pitch'], ['A / D', 'Roll / turn'], ['↑ / ↓', 'Direct pitch'], ['Shift (hold)', 'High-Alpha maneuver']];
 const DRONE_KEYS: KeyRows = [['Mouse', 'Aim / steer'], ['W / S', 'Speed'], ['A / D', 'Turn']];
 const OPTIC = ['Right click', 'Optic'] as const;
+const TURRET_LOCK_KEY = ['T', 'Turret lock-on'] as const;
 const FLARE_KEY = ['E', 'Deploy flares'] as const;
 const SD_KEY = ['J (hold)', 'Self-destruct'] as const;
 const CONTROL_GUIDES = {
-  tank: [...DRIVE_KEYS, ['Left click', 'Main gun'], ['Space', 'Machine gun'], ['1 / 2 / Q', 'Ammo'], FLARE_KEY, OPTIC],
-  light: [...DRIVE_KEYS, ['Click / Space', 'Fire gun'], ['1 / 2 / Q', 'Ammo belt'], FLARE_KEY, OPTIC],
-  dual: [...DRIVE_KEYS, ['1 / 2', 'Missiles / gun'], ['Left click', 'Fire selected'], ['Space', 'Fire gun'], FLARE_KEY, OPTIC],
-  rocket: [...DRIVE_KEYS, ['Left click', 'Fire salvo'], ['1 / 2 / Q', 'Rocket type'], FLARE_KEY, OPTIC],
+  tank: [...DRIVE_KEYS, ['Left click', 'Main gun'], ['Space', 'Machine gun'], ['1 / 2 / Q', 'Ammo'], TURRET_LOCK_KEY, FLARE_KEY, OPTIC],
+  light: [...DRIVE_KEYS, ['Click / Space', 'Fire gun'], ['1 / 2 / Q', 'Ammo belt'], TURRET_LOCK_KEY, FLARE_KEY, OPTIC],
+  dual: [...DRIVE_KEYS, ['1 / 2', 'Missiles / gun'], ['Left click', 'Fire selected'], ['Space', 'Fire gun'], TURRET_LOCK_KEY, FLARE_KEY, OPTIC],
+  rocket: [...DRIVE_KEYS, ['Left click', 'Fire salvo'], ['1 / 2 / Q', 'Rocket type'], TURRET_LOCK_KEY, FLARE_KEY, OPTIC],
   carrier: [...DRIVE_KEYS, ['1 / 2', 'Gun drone / impact FPV'], ['Left click', 'Launch'], FLARE_KEY, OPTIC],
   air: [...PILOT_KEYS, ['1 / 2', 'Missiles / gun'], ['Left click', 'Fire selected'], ['Space', 'Fire gun'], FLARE_KEY, OPTIC],
   jet: [...JET_KEYS, ['1 / 2', 'AIM missiles / Vulcan'], ['Left click', 'Fire selected'], ['Space', 'Fire 20 mm Vulcan'], FLARE_KEY, OPTIC],
@@ -205,6 +206,10 @@ export class HUD {
   private readonly lkBracketsEl: SVGGElement;
   private readonly lkSquareEl: SVGRectElement;
   private readonly lkLabelEl: SVGTextElement;
+  private readonly turretTrackEl: HTMLDivElement;
+  private readonly turretTrackLabelEl: HTMLSpanElement;
+  private readonly turretLeadEl: HTMLDivElement;
+  private lastTurretTrackText = '';
   private fpvEl: HTMLDivElement | null = null;
   private readonly killBannerEl: HTMLDivElement;
   private readonly damageArcEl: HTMLDivElement;
@@ -316,6 +321,9 @@ export class HUD {
     this.lkBracketsEl = reticles.lkBrackets;
     this.lkSquareEl = reticles.lkSquare;
     this.lkLabelEl = reticles.lkLabel;
+    this.turretTrackEl = reticles.turretTrack;
+    this.turretTrackLabelEl = reticles.turretTrackLabel;
+    this.turretLeadEl = reticles.turretLead;
     this.root.appendChild(reticles.layer);
 
     // 6. Bottom-Left Live Paper-Doll & Vehicle Propulsion/Ordnance Panel
@@ -551,6 +559,8 @@ export class HUD {
       this.lkBracketsEl.style.opacity = '0';
       this.lkSquareEl.style.opacity = '0';
       this.lkLabelEl.style.opacity = '0';
+      this.turretTrackEl.style.opacity = '0';
+      this.turretLeadEl.style.opacity = '0';
     } else {
       this.vehiclePanelEl.style.display = '';
     }
@@ -779,6 +789,32 @@ export class HUD {
       this.lkLabelEl.style.opacity = lk.locked ? '1' : '0';
     } else {
       this.lockBoxEl.style.opacity = '0';
+    }
+
+    // 6. Tank Turret FCS Target Lock-On ([T]) cyan-emerald track box & predicted lead diamond
+    const tl = t.fpv ? undefined : t.turretLock;
+    const showTurretTrack = Boolean(tl && tl.onScreen) && showHudReticles && !this.briefingVisible;
+    if (showTurretTrack && tl) {
+      const size = clamp(29000 / Math.max(40, tl.rangeMeters), 44, 156);
+      this.turretTrackEl.style.opacity = '1';
+      this.turretTrackEl.style.width = `${size.toFixed(0)}px`;
+      this.turretTrackEl.style.height = `${size.toFixed(0)}px`;
+      this.turretTrackEl.style.transform = `translate3d(${tl.screenX.toFixed(1)}px, ${tl.screenY.toFixed(1)}px, 0) translate(-50%, -50%)`;
+      const labelTxt = `TRACK · ${tl.label} · ${Math.round(tl.rangeMeters)} M`;
+      if (labelTxt !== this.lastTurretTrackText) {
+        this.lastTurretTrackText = labelTxt;
+        this.turretTrackLabelEl.textContent = labelTxt;
+      }
+    } else {
+      this.turretTrackEl.style.opacity = '0';
+    }
+
+    const showTurretLead = Boolean(tl && tl.leadOnScreen) && showHudReticles && !this.briefingVisible;
+    if (showTurretLead && tl) {
+      this.turretLeadEl.style.opacity = '1';
+      this.turretLeadEl.style.transform = `translate3d(${tl.leadScreenX.toFixed(1)}px, ${tl.leadScreenY.toFixed(1)}px, 0) translate(-50%, -50%)`;
+    } else {
+      this.turretLeadEl.style.opacity = '0';
     }
   }
 
@@ -1846,6 +1882,9 @@ export class HUD {
     lkBrackets: SVGGElement;
     lkSquare: SVGRectElement;
     lkLabel: SVGTextElement;
+    turretTrack: HTMLDivElement;
+    turretTrackLabel: HTMLSpanElement;
+    turretLead: HTMLDivElement;
   } {
     const layer = document.createElement('div');
     layer.className = 'fcs-reticle-layer';
@@ -1979,6 +2018,31 @@ export class HUD {
     const lkSquare = lockBox.querySelector('.fcs-lk-square') as SVGRectElement;
     const lkLabel = lockBox.querySelector('.fcs-lk-label') as SVGTextElement;
 
+    // 7. Tank Turret FCS Track Box (cyan-emerald brackets + telemetry label + [T] UNLOCK hint)
+    const turretTrack = document.createElement('div');
+    turretTrack.className = 'fcs-turret-track';
+    turretTrack.innerHTML = `
+      <span class="fcs-turret-track-label">TRACK</span>
+      <svg viewBox="0 0 100 100" width="100%" height="100%" preserveAspectRatio="none">
+        <path class="fcs-tt-brackets" d="M24 4 L4 4 L4 24 M76 4 L96 4 L96 24 M24 96 L4 96 L4 76 M76 96 L96 96 L96 76" fill="none"/>
+        <path class="fcs-tt-ticks" d="M50 0 L50 8 M50 100 L50 92 M0 50 L8 50 M100 50 L92 50" fill="none"/>
+      </svg>
+      <span class="fcs-turret-track-hint">[T] UNLOCK</span>
+    `;
+    layer.appendChild(turretTrack);
+    const turretTrackLabel = turretTrack.querySelector('.fcs-turret-track-label') as HTMLSpanElement;
+
+    // 8. FCS Predicted Ballistic Lead Diamond
+    const turretLead = document.createElement('div');
+    turretLead.className = 'fcs-turret-lead';
+    turretLead.innerHTML = `
+      <svg viewBox="0 0 24 24" width="22" height="22">
+        <polygon class="fcs-tt-diamond" points="12,2 22,12 12,22 2,12" fill="none"/>
+        <circle class="fcs-tt-dot" cx="12" cy="12" r="2"/>
+      </svg>
+    `;
+    layer.appendChild(turretLead);
+
     return {
       layer,
       commanderAim,
@@ -1993,6 +2057,9 @@ export class HUD {
       lkBrackets,
       lkSquare,
       lkLabel,
+      turretTrack,
+      turretTrackLabel,
+      turretLead,
     };
   }
 

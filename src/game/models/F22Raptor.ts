@@ -1304,6 +1304,7 @@ export function buildF22RaptorRig(team: Team): InstantiatedTankRig {
 
   let burnerPulse = 0;
   let lastThrottle = 0;
+  let gearExplicit = false;
 
   const updatePlumes = (t: number) => {
     const show = t > 0.28;
@@ -1355,11 +1356,17 @@ export function buildF22RaptorRig(team: Team): InstantiatedTankRig {
     hullMeshes,
     spinRotors(dt) {
       burnerPulse += dt * 34;
-      const rootY = root.getLocalPosition().y;
-      setVisible(gearGroup, rootY <= 12);
+      if (!gearExplicit) {
+        const rootY = root.getLocalPosition().y;
+        setVisible(gearGroup, rootY <= 12);
+      }
       if (lastThrottle > 0.28) {
         updatePlumes(lastThrottle);
       }
+    },
+    setGear(deployed) {
+      gearExplicit = true;
+      setVisible(gearGroup, deployed);
     },
     articulate(throttle01) {
       lastThrottle = clamp(throttle01, 0, 1);

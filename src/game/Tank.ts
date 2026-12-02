@@ -1050,7 +1050,10 @@ export class Tank implements TankEntity {
     }
     if (this.stats.drive === 'air') {
       this.rig.spinRotors?.(dt * (0.42 + this.flightThrottle * 0.7));
-      if (this.stats.airModel === 'jet') this.rig.articulate?.(this.flightThrottle);
+      if (this.stats.airModel === 'jet') {
+        this.rig.articulate?.(this.flightThrottle);
+        this.rig.setGear?.(this.position.y <= 26 && this.velocity.length() < 68);
+      }
     } else {
       this.rig.spinRotors?.(dt);
       if (this.rig.wheels.length > 0 && Math.abs(this.speed) > 0.05) {
@@ -1716,17 +1719,42 @@ export class Tank implements TankEntity {
     if (Math.abs(p.z) > limit) { p.z = Math.sign(p.z) * limit; v.z = 0; }
     const nextWater = world.getWaterDepthAt?.(p.x, p.z) ?? 0;
     const floor = world.getHeightAt(p.x, p.z) + nextWater;
-    if (p.y <= floor + 0.05) {
-      p.y = floor;
-      const rotorGroundStrike = this.flightThrottle > 0.15 && rotor.y < 0.25;
-      if (this.hasLiftedOff || rotorGroundStrike || nextWater > 0.25) {
+    if (p.y <= floor + 0.06) {
+      const horizSpd = Math.hypot(v.x, v.z);
+      const inWater = nextWater > 0.25;
+      const rotorGroundStrike = rotor.y < 0.85 && (this.hasLiftedOff || this.flightThrottle > 0.15);
+      const hardSlam = v.y < -5.2;
+      const fastCrash = this.hasLiftedOff && horizSpd > 10.5;
+      const deadEngineCrash = engineOut && this.hasLiftedOff;
+      if (inWater || rotorGroundStrike || hardSlam || fastCrash || deadEngineCrash) {
+        p.y = floor;
         this._dkHitPoint.set(p.x, p.y + 0.8, p.z);
         onCrashExplosion?.(this._dkHitPoint);
-        this.killTank(true, nextWater > 0.25 ? 'CRASHED INTO WATER' : rotorGroundStrike ? 'ROTOR STRIKE' : 'GROUND IMPACT');
+        const reason = inWater
+          ? 'CRASHED INTO WATER'
+          : rotorGroundStrike
+            ? 'ROTOR STRIKE'
+            : deadEngineCrash
+              ? 'ENGINE FAILURE CRASH'
+              : 'GROUND IMPACT';
+        this.killTank(true, reason);
         return;
       }
-      if (v.y < -5.5) this._damageModule('engine', Math.min(1, (-v.y - 5.5) * 0.067));
+      // Safe controlled touchdown: settle cleanly onto skids with strong braking and auto-leveling
+      p.y = floor;
       v.y = Math.max(0, v.y);
+      const skidBrake = Math.exp(-7 * dt);
+      v.x *= skidBrake;
+      v.z *= skidBrake;
+      if (this.hasLiftedOff) {
+        const levelDecay = Math.exp(-6.5 * dt);
+        pose.x *= levelDecay;
+        pose.z *= levelDecay;
+        setLocalEulerRad(this.rig.hullTiltGroup, pose.x, pose.y, pose.z, 'YXZ');
+      }
+      if (this.hasLiftedOff && Math.hypot(v.x, v.z) < 2.5 && Math.abs(pose.x) < 0.04 && Math.abs(pose.z) < 0.04) {
+        this.hasLiftedOff = false;
+      }
     }
     this.speed = Math.hypot(v.x, v.z);
     this.root.setLocalPosition(p);
@@ -1750,12 +1778,11 @@ export class Tank implements TankEntity {
     onCrashExplosion?: (pos: Vec3) => void,
     onVapor?: (pos: Vec3, intensity01: number) => void
   ): void {
-    const minThrottle = this.hasLiftedOff ? 0.22 : 0;
+    // True 0.0 .. 1.0 throttle — no artificial airborne throttle floor!
     if (!pilotOut && intent?.collectiveAdjust) {
-      this.flightThrottle = clamp(this.flightThrottle + intent.collectiveAdjust * dt * 0.85, minThrottle, 1);
-    } else if (this.hasLiftedOff && this.flightThrottle < minThrottle) {
-      this.flightThrottle = minThrottle;
+      this.flightThrottle = clamp(this.flightThrottle + intent.collectiveAdjust * dt * 0.85, 0, 1);
     }
+    const airbrake = !pilotOut && this.flightThrottle <= 0.02 && (intent?.collectiveAdjust ?? 0) < -0.1;
 
     const p = this.position;
     const v = this.velocity;
@@ -1767,11 +1794,18 @@ export class Tank implements TankEntity {
     const control = pilotOut || engineOut ? 0 : Math.sqrt(mobility);
     const highAlpha = Boolean(intent?.highAlpha && this.hasLiftedOff && control > 0.2);
     this.highAlphaActive = highAlpha;
+    const onRunwayRollout = p.y <= ground + 0.14 && this.flightThrottle < 0.25;
 
     // 1. Nose Orientation: Mouse aim + A/D keyboard roll/steering + Arrow pitch + Shift high-alpha boost
-    const yawRateCap = (highAlpha ? 3.8 : 1.75) * control;
-    const pitchRateCap = (highAlpha ? 4.4 : 2.15) * control;
-    const rollRateCap = (highAlpha ? 5.0 : 3.6) * control;
+    const preAirSpd = v.length();
+    const aeroAuth = !this.hasLiftedOff
+      ? 1.0
+      : highAlpha
+        ? Math.max(0.28, this.flightThrottle)
+        : clamp(preAirSpd / 26, 0.2, 1.0);
+    const yawRateCap = (highAlpha ? 3.8 : 1.75) * control * aeroAuth;
+    const pitchRateCap = (highAlpha ? 4.4 : 2.15) * control * aeroAuth;
+    const rollRateCap = (highAlpha ? 5.0 : 3.6) * control * aeroAuth;
 
     const kbRoll = -(intent?.steer ?? 0); // A (+1 steer) rolls left (-z), D (-1 steer) rolls right (+z)
     const kbPitch = intent?.throttle ?? 0; // ArrowUp/Down direct pitch when provided
@@ -1783,8 +1817,8 @@ export class Tank implements TankEntity {
       const yawResp = highAlpha ? 6.8 : 3.4;
       yawDelta = clamp(yawErr * (1 - Math.exp(-yawResp * dt)), -yawRateCap * dt, yawRateCap * dt);
       this.hullYaw = wrapAnglePi(this.hullYaw + yawDelta);
-      // Coordinated auto-bank into cursor turns when airborne (yields to explicit A/D roll)
-      if (this.hasLiftedOff && !hasManualRoll) {
+      // Coordinated auto-bank into cursor turns when airborne (yields to explicit A/D roll and runway rollout)
+      if (this.hasLiftedOff && !onRunwayRollout && !hasManualRoll) {
         const targetBank = clamp(-yawErr * (highAlpha ? 1.1 : 1.55), -1.18, 1.18);
         const bankErr = wrapAnglePi(targetBank - pose.z);
         pose.z = wrapAnglePi(pose.z + clamp(bankErr * (1 - Math.exp(-5.5 * dt)), -rollRateCap * dt, rollRateCap * dt));
@@ -1792,17 +1826,17 @@ export class Tank implements TankEntity {
     }
 
     if (hasManualRoll && control > 0) {
-      const rStep = kbRoll * rollRateCap * 0.85 * dt + (intent?.flightRollDelta ?? 0) * control;
-      pose.z = wrapAnglePi(pose.z + rStep);
-      // Banking with A/D also carves a smooth turn on the ground or in the air!
-      if (this.hasLiftedOff) {
-        this.hullYaw = wrapAnglePi(this.hullYaw - Math.sin(pose.z) * (highAlpha ? 1.9 : 1.35) * dt);
-      } else {
+      if (!this.hasLiftedOff || onRunwayRollout) {
         this.hullYaw = wrapAnglePi(this.hullYaw + (intent?.steer ?? 0) * 1.4 * dt);
+        pose.z *= Math.exp(-9 * dt);
+      } else {
+        const rStep = kbRoll * rollRateCap * 0.85 * dt + (intent?.flightRollDelta ?? 0) * control;
+        pose.z = wrapAnglePi(pose.z + rStep);
+        this.hullYaw = wrapAnglePi(this.hullYaw - Math.sin(pose.z) * (highAlpha ? 1.9 : 1.35) * dt);
       }
-    } else if (!this.hasLiftedOff) {
+    } else if (!this.hasLiftedOff || onRunwayRollout) {
       // Keep wings level while rolling on runway
-      pose.z *= Math.exp(-8 * dt);
+      pose.z *= Math.exp(-9 * dt);
     }
 
     // Pitch: mouse pitch target (`-flightAimPitch` because negative pose.x pitches nose UP in PlayCanvas)
@@ -1811,9 +1845,11 @@ export class Tank implements TankEntity {
       if (Math.abs(kbPitch) > 0.05) {
         pose.x = wrapAnglePi(pose.x + kbPitch * pitchRateCap * 0.75 * dt);
       } else if (intent?.flightAimPitch !== undefined) {
-        const desiredPoseX = this.hasLiftedOff
-          ? wrapAnglePi(-intent.flightAimPitch)
-          : clamp(-intent.flightAimPitch, -0.32, 0.02); // on ground: can pull nose up for takeoff, never dig into dirt
+        const desiredPoseX = onRunwayRollout
+          ? clamp(-intent.flightAimPitch, -0.02, 0.02)
+          : this.hasLiftedOff
+            ? wrapAnglePi(-intent.flightAimPitch)
+            : clamp(-intent.flightAimPitch, -0.32, 0.02); // on ground: can pull nose up for takeoff, never dig into dirt
         const pErr = wrapAnglePi(desiredPoseX - pose.x);
         const pResp = highAlpha ? 7.5 : 4.2;
         pose.x = wrapAnglePi(pose.x + clamp(pErr * (1 - Math.exp(-pResp * dt)), -pitchRateCap * dt, pitchRateCap * dt));
@@ -1822,63 +1858,113 @@ export class Tank implements TankEntity {
       }
     }
 
-    // 2. Aerodynamics + Twin F119 Thrust-Vectoring Propulsion
+    // 2. Energy-Conserving Fixed-Wing Aerodynamics + Twin F119 Propulsion
     const sinH = Math.sin(this.hullYaw), cosH = Math.cos(this.hullYaw);
-    // Compute world-space nose forward vector from (hullYaw, pose.x, pose.z)
-    applyQuat(_tmpVecA.set(0, 0, 1), quatFromEuler(_tmpQuat, pose.x, pose.y, pose.z, 'YXZ'));
+    quatFromEuler(_tmpQuat, pose.x, pose.y, pose.z, 'YXZ');
+    // World-space nose forward vector from (hullYaw, pose.x, pose.z)
+    applyQuat(_tmpVecA.set(0, 0, 1), _tmpQuat);
     const noseX = _tmpVecA.x * cosH + _tmpVecA.z * sinH;
     const noseY = _tmpVecA.y;
     const noseZ = -_tmpVecA.x * sinH + _tmpVecA.z * cosH;
+    // World-space local UP vector (wingUp)
+    applyQuat(_tmpVecB.set(0, 1, 0), _tmpQuat);
+    const upX = _tmpVecB.x * cosH + _tmpVecB.z * sinH;
+    const upY = _tmpVecB.y;
+    const upZ = -_tmpVecB.x * sinH + _tmpVecB.z * cosH;
 
-    const airSpeed = v.length();
     const maxJetSpd = this.stats.maxForwardSpeed * (this.isHuman ? 1 : 0.72);
-    const targetSpd = engineOut ? 12 : (this.hasLiftedOff ? 34 : 0) + this.flightThrottle * (maxJetSpd - (this.hasLiftedOff ? 34 : 0));
 
     if (!this.hasLiftedOff) {
-      // Short-field runway acceleration + automatic smooth rotation liftoff once speed > 24 m/s
-      const thrustAccel = engineOut ? -8 : this.flightThrottle * 48 * mobility;
+      // Runway taxi, braking, takeoff acceleration & rotation
+      const thrustAcc = engineOut ? 0 : this.flightThrottle * 36.0 * mobility;
       const fwdSpd = Math.max(0, v.x * sinH + v.z * cosH);
-      const nextFwd = Math.min(maxJetSpd, Math.max(0, fwdSpd + (thrustAccel - fwdSpd * 0.22) * dt));
-      if (nextFwd > 24 && (pose.x < -0.04 || this.flightThrottle > 0.55)) {
-        const climbPitch = Math.max(0.24, -pose.x);
+      const wheelBrake = this.flightThrottle < 0.1
+        ? (airbrake || (intent?.collectiveAdjust ?? 0) < -0.1 ? 18.0 : 8.5)
+        : 0;
+      const rollDrag = 0.00145 * fwdSpd * fwdSpd + 0.12 * fwdSpd + wheelBrake;
+      const nextFwd = clamp(fwdSpd + (thrustAcc - rollDrag) * dt, 0, maxJetSpd);
+      if (this.flightThrottle > 0.35 && nextFwd > 26 && (pose.x < -0.04 || this.flightThrottle > 0.55)) {
+        const climbPitch = Math.max(0.22, -pose.x);
         v.set(sinH * nextFwd * Math.cos(climbPitch), nextFwd * Math.sin(climbPitch), cosH * nextFwd * Math.cos(climbPitch));
       } else {
         v.set(sinH * nextFwd, Math.max(0, v.y), cosH * nextFwd);
       }
     } else {
-      // Airborne fixed-wing thrust & AoA coupling
-      const speedAlongNose = v.x * noseX + v.y * noseY + v.z * noseZ;
-      const cosAoA = airSpeed > 2 ? clamp(speedAlongNose / airSpeed, -1, 1) : 1;
+      // Airborne fixed-wing physics: true gravity + thrust along nose + wing lift along wingUp + drag + stall
+      const airSpeed = v.length();
+      const dotNose = v.x * noseX + v.y * noseY + v.z * noseZ;
+      const vFwd = Math.max(0, dotNose);
+      const cosAoA = airSpeed > 1.5 ? clamp(dotNose / airSpeed, -1, 1) : 1;
       const sinAoASq = Math.max(0, 1 - cosAoA * cosAoA);
 
-      // High-alpha bleeds speed through induced drag while letting nose whip off velocity vector!
-      const aoaDrag = sinAoASq * (highAlpha ? 26 : 14);
-      const thrustAcc = engineOut ? -6 : (targetSpd - speedAlongNose) * (highAlpha ? 1.15 : 1.55);
-      v.x += noseX * (thrustAcc - aoaDrag * 0.35) * dt;
-      v.y += noseY * (thrustAcc - aoaDrag * 0.35) * dt;
-      v.z += noseZ * (thrustAcc - aoaDrag * 0.35) * dt;
+      // (a) Gravity ALWAYS acts on the jet (climbing trades kinetic energy for altitude; diving accelerates!)
+      v.y -= 9.81 * dt;
 
-      // Aerodynamic velocity-to-nose alignment (tight in normal flight, loose in Shift high-alpha Cobra!)
-      const curSpd = Math.max(18, v.length() * (1 - aoaDrag * 0.012 * dt));
-      const alignRate = engineOut ? 0.5 : highAlpha ? 0.85 : 5.4;
-      const alignT = 1 - Math.exp(-alignRate * dt);
-      const desVx = noseX * curSpd;
-      const desVy = noseY * curSpd;
-      const desVz = noseZ * curSpd;
-      v.x += (desVx - v.x) * alignT;
-      v.y += (desVy - v.y) * alignT;
-      v.z += (desVz - v.z) * alignT;
+      // (b) Real Engine Thrust strictly along the nose forward vector (0 when throttle = 0!)
+      const thrustAcc = engineOut ? 0 : this.flightThrottle * 29.0 * mobility;
+      v.x += noseX * thrustAcc * dt;
+      v.y += noseY * thrustAcc * dt;
+      v.z += noseZ * thrustAcc * dt;
 
-      // Mild gravity pull when slow or engine out (high speed wing lift compensates gravity cleanly)
-      const liftFrac = clamp((curSpd - 16) / 26, 0, 1);
-      v.y -= 9.81 * (engineOut ? 0.85 : 1 - liftFrac * 0.96) * dt;
+      // (c) Real Aerodynamic Wing Lift along wingUp, scaled by dynamic pressure.
+      //     When pitching straight up (upY ~= 0), wing lift produces ZERO vertical lift!
+      const qDyn = clamp((vFwd / 34) * (vFwd / 34), 0, 1.25);
+      const rawLift = 9.81 * qDyn * clamp(upY, -0.3, 1.0);
+      // Cap positive lift to 1G when already level/climbing so level cruise never balloons upward,
+      // while allowing up to 1.25G when banked or arresting sink.
+      const liftAcc = (upY > 0.05 && v.y > noseY * vFwd - 0.5)
+        ? Math.min(rawLift, 9.81 * clamp(upY, 0, 1))
+        : rawLift;
+      v.x += upX * liftAcc * dt;
+      v.y += upY * liftAcc * dt;
+      v.z += upZ * liftAcc * dt;
+
+      // Gentle level-flight vertical damping ONLY when wings & nose are level and airspeed > 34 m/s
+      if (upY > 0.85 && Math.abs(noseY) < 0.18 && vFwd > 34) {
+        v.y += (noseY * vFwd - v.y) * (1 - Math.exp(-2.4 * dt));
+      }
+
+      // (d) Aerodynamic Drag: parasitic + high-AoA induced + airbrake at 0 throttle
+      const spdPost = v.length();
+      if (spdPost > 0.05) {
+        const parasiticDrag = 0.00145 * spdPost * spdPost;
+        const inducedDrag = sinAoASq * (highAlpha ? 24 : 13) * clamp(spdPost / 25, 0.2, 1.5);
+        const airbrakeDrag = airbrake ? 7.5 : 0;
+        const totalDecel = (parasiticDrag + inducedDrag + airbrakeDrag) * dt;
+        const nextSpd = Math.max(0, spdPost - totalDecel);
+        v.mulScalar(nextSpd / spdPost);
+      }
+
+      // (e) Aerodynamic Velocity-to-Nose Alignment (pure direction rotation preserving exact speed — no fake speed floor!)
+      const curSpd = v.length();
+      const postDotNose = v.x * noseX + v.y * noseY + v.z * noseZ;
+      if (curSpd > 6 && postDotNose > 2) {
+        const alignRate = (engineOut ? 0.5 : highAlpha ? 0.85 : 4.2) * clamp(vFwd / 40, 0.15, 1.0);
+        const alignT = 1 - Math.exp(-alignRate * dt);
+        v.x += (noseX * curSpd - v.x) * alignT;
+        v.y += (noseY * curSpd - v.y) * alignT;
+        v.z += (noseZ * curSpd - v.z) * alignT;
+        const alignedLen = v.length();
+        if (alignedLen > 0.001) v.mulScalar(curSpd / alignedLen);
+      }
+
+      // (f) Stall Physics (at low forward airspeed < 24 m/s, above ground effect): nose droops gently toward downward velocity vector
+      if (vFwd < 24 && !(highAlpha && this.flightThrottle > 0.55) && p.y > ground + 12.0) {
+        const stallFrac = clamp((24 - vFwd) / 18, 0, 1);
+        const horizSpd = Math.hypot(v.x, v.z);
+        const velPitch = Math.atan2(v.y, Math.max(2, horizSpd));
+        const targetDroopPoseX = clamp(-velPitch, 0.18, 1.05);
+        if (pose.x < targetDroopPoseX) {
+          pose.x = wrapAnglePi(pose.x + Math.min(targetDroopPoseX - pose.x, stallFrac * 2.1 * dt));
+        }
+      }
 
       // Clamp maximum airspeed
       const finalSpd = v.length();
       if (finalSpd > maxJetSpd * 1.1) v.mulScalar((maxJetSpd * 1.1) / finalSpd);
 
       // Subtle wingtip condensation vapor during high-alpha / high-G maneuvers
-      if ((highAlpha || sinAoASq > 0.14) && onVapor) {
+      if ((highAlpha || sinAoASq > 0.14) && curSpd > 30 && onVapor) {
         this.jetVaporAccum += dt;
         if (this.jetVaporAccum >= 0.05) {
           this.jetVaporAccum = 0;
@@ -1920,18 +2006,61 @@ export class Tank implements TankEntity {
 
     const nextWater = world.getWaterDepthAt?.(p.x, p.z) ?? 0;
     const floor = world.getHeightAt(p.x, p.z) + nextWater;
-    if (p.y <= floor + 0.06) {
-      p.y = floor;
-      if (this.hasLiftedOff || nextWater > 0.25) {
+    if (p.y <= floor + 0.08) {
+      const speedNow = v.length();
+      const inWater = nextWater > 0.25;
+      const safeTouchdown =
+        !inWater &&
+        !engineOut &&
+        Math.abs(pose.z) <= 0.38 &&
+        pose.x >= -0.40 &&
+        pose.x <= 0.20 &&
+        v.y >= -7.5 &&
+        speedNow <= 68;
+      if (inWater || (this.hasLiftedOff && !safeTouchdown)) {
+        p.y = floor;
         this._dkHitPoint.set(p.x, p.y + 0.9, p.z);
         onCrashExplosion?.(this._dkHitPoint);
-        this.killTank(true, nextWater > 0.25 ? 'CRASHED INTO WATER' : 'GROUND IMPACT');
+        const reason = inWater
+          ? 'CRASHED INTO WATER'
+          : engineOut
+            ? 'ENGINE FAILURE CRASH'
+            : Math.abs(pose.z) > 0.36
+              ? 'WING STRIKE'
+              : 'GROUND IMPACT';
+        this.killTank(true, reason);
         return;
       }
+      // Safe controlled jet landing & runway rollout!
+      p.y = floor;
       v.y = Math.max(0, v.y);
+      pose.z *= Math.exp(-9 * dt);
+      if (this.flightThrottle < 0.35 || pose.x > 0) {
+        pose.x *= Math.exp(-7 * dt);
+      }
+      if (this.hasLiftedOff) {
+        const horizSpd = Math.hypot(v.x, v.z);
+        if (horizSpd > 0.01) {
+          const wheelBrake = this.flightThrottle < 0.1
+            ? (airbrake || (intent?.collectiveAdjust ?? 0) < -0.1 ? 18.0 : 9.5)
+            : 0.4;
+          const decel = (wheelBrake + 0.002 * horizSpd * horizSpd) * dt;
+          const nextH = Math.max(0, horizSpd - decel);
+          const scale = nextH / horizSpd;
+          v.x *= scale;
+          v.z *= scale;
+        }
+        if (Math.hypot(v.x, v.z) < 22) {
+          this.hasLiftedOff = false;
+        }
+      }
     }
 
+    const aglAfter = Math.max(0, p.y - floor);
     this.speed = v.length();
+    const gearDown = !this.hasLiftedOff || (aglAfter < 26 && this.speed < 68);
+    this.rig.setGear?.(gearDown);
+
     this.root.setLocalPosition(p);
     setLocalEulerRad(this.root, 0, this.hullYaw, 0);
     setLocalEulerRad(this.rig.hullTiltGroup, pose.x, pose.y, pose.z, 'YXZ');
@@ -3138,6 +3267,7 @@ export class Tank implements TankEntity {
     this.flightThrottle = 0;
     this.highAlphaActive = false;
     this.hasLiftedOff = false;
+    if (this.stats.airModel === 'jet') this.rig.setGear?.(true);
     this.jetVaporAccum = 0;
     this.flaresLeft = this.stats.flareCapacity ?? 0;
     this.flareCooldown = 0;

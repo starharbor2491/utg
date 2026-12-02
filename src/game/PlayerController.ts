@@ -1,9 +1,18 @@
 import type { Entity } from 'playcanvas';
+import { GRAVITY, solveBallisticAim, solveRocketAim } from './Ballistics';
 import { clamp, quatFromEuler, Quat, radToDeg, Vec3 } from './engine/math';
 import type { TankEntity, TankIntent, TerrainQuery } from './types';
 import { AIRCRAFT_ROTATION_GAIN } from './types';
 
 const BASE_FOV_DEG = 58;
+const TURRET_LOCK_CONE_COS = Math.cos((10 * Math.PI) / 180);
+const TURRET_LOCK_ACQUIRE_RANGE = 1350;
+const TURRET_LOCK_DROP_RANGE = 1450;
+const TURRET_LOCK_LOS_DROP_SEC = 3.0;
+
+function canUseTurretLock(tank: TankEntity): boolean {
+  return tank.stats.drive !== 'air' && tank.stats.vehicleClass !== 'support';
+}
 const DEFAULT_SNIPER_FOV_DEG = 22; // ~2.8x optical magnification
 const DEFAULT_TP_DISTANCE = 11.5;
 const MIN_TP_DISTANCE = 7.5;
@@ -66,6 +75,19 @@ export class PlayerController {
   private _keepEngagedOnUnlock = false;
   private pendingShellSlot: 0 | 1 | 'toggle' | null = null;
   private pendingFlare = false;
+  private pendingTurretLockToggle = false;
+  private _turretLockTarget: TankEntity | null = null;
+  private _turretLockLosLostSec = 0;
+  private _turretLockLosTimer = 0;
+  private _turretLockRocketTimer = 0;
+  private readonly _turretLockSmoothedVel = new Vec3();
+  private readonly _turretLockAimWorld = new Vec3();
+  private readonly _turretLockTargetCenter = new Vec3();
+  private readonly _turretLockMuzzlePos = new Vec3();
+  private readonly _turretLockMuzzleDir = new Vec3();
+  private readonly _turretLockOrigin = new Vec3();
+  private readonly _turretLockToTarget = new Vec3();
+  public readonly turretLockLeadWorld = new Vec3();
   private selfDestructHold = 0;
   public selfDestructProgress = 0;
   private lastDragX: number | null = null;
@@ -174,6 +196,10 @@ export class PlayerController {
           this.pendingShellSlot = slot === null ? 'toggle' : slot === 'toggle' ? null : slot === 0 ? 1 : 0;
         } else if (e.code === 'KeyE') {
           if (this.pointerLocked && !this.freeLooking) this.pendingFlare = true;
+        } else if (e.code === 'KeyT') {
+          if (this.pointerLocked && !this.freeLooking && !this.droneMode) {
+            this.pendingTurretLockToggle = true;
+          }
         } else if (e.code === 'Escape' || e.code === 'KeyP') {
           if (this._pointerLocked) {
             document.exitPointerLock?.();
@@ -376,6 +402,17 @@ export class PlayerController {
     return this._pointerLockBlocked;
   }
 
+  public get turretLockTarget(): TankEntity | null {
+    return this._turretLockTarget;
+  }
+
+  public clearTurretLock(): void {
+    this._turretLockTarget = null;
+    this._turretLockLosLostSec = 0;
+    this._turretLockLosTimer = 0;
+    this._turretLockRocketTimer = 0;
+  }
+
   public setEngaged(engaged: boolean): void {
     this._engaged = engaged;
   }
@@ -406,6 +443,7 @@ export class PlayerController {
     this._droneDX = this._droneDY = 0;
     this.pendingShellSlot = null;
     this.pendingFlare = false;
+    this.pendingTurretLockToggle = false;
     this.selfDestructHold = 0;
     this.selfDestructProgress = 0;
     this.lastDragX = this.lastDragY = null;
@@ -567,6 +605,7 @@ export class PlayerController {
     }
 
     if (!freeLook && !this.droneMode) this.updateAim(playerTank, world, allTanks);
+    this.updateTurretLock(safeDt, playerTank, world, allTanks);
 
     // Apply trauma shake (from EffectsManager impulses + direct addShake)
     if (shakeTrauma > 0) {
@@ -627,6 +666,7 @@ export class PlayerController {
       this.intent.steer = 0;
       this.intent.brake = true;
       this.intent.aimPoint.copy(this.commanderAimWorld);
+      this.intent.seekerAimPoint = undefined;
       this.intent.fireCannon = false;
       this.intent.fireMG = false;
       this.intent.selectShell = null;
@@ -654,6 +694,7 @@ export class PlayerController {
       // hold turret: aim at a point along the current muzzle line
       playerTank.getMuzzleWorld(this._holdPos, this._holdDir);
       this.intent.aimPoint.copy(this._holdPos).addScaled(this._holdDir, 80);
+      this.intent.seekerAimPoint = undefined;
       return this.intent;
     }
 
@@ -694,7 +735,13 @@ export class PlayerController {
           Number(this.keysDown.has('ControlLeft') || this.keysDown.has('ControlRight'))
         : undefined;
     }
-    this.intent.aimPoint.copy(this.commanderAimWorld);
+    if (this._turretLockTarget && this._turretLockTarget.alive) {
+      this.intent.aimPoint.copy(this._turretLockAimWorld);
+      this.intent.seekerAimPoint = this._turretLockTargetCenter;
+    } else {
+      this.intent.aimPoint.copy(this.commanderAimWorld);
+      this.intent.seekerAimPoint = undefined;
+    }
     // Handle [1], [2], or [Q] shell / belt slot toggle
     if (this.pendingShellSlot !== null) {
       if (this.pendingShellSlot === 'toggle') {
@@ -778,6 +825,186 @@ export class PlayerController {
     }
 
     this.commanderAimWorld.copy(this._rayOrigin).addScaled(this._lookDir, bestAimDist);
+  }
+
+  private acquireTurretLockTarget(
+    playerTank: TankEntity,
+    world: TerrainQuery,
+    allTanks: readonly TankEntity[]
+  ): TankEntity | null {
+    // Keep top-3 angular candidates inside the 10 deg sight cone (zero allocations)
+    let c0: TankEntity | null = null, d0 = TURRET_LOCK_CONE_COS;
+    let c1: TankEntity | null = null, d1 = TURRET_LOCK_CONE_COS;
+    let c2: TankEntity | null = null, d2 = TURRET_LOCK_CONE_COS;
+
+    for (let i = 0; i < allTanks.length; i++) {
+      const t = allTanks[i];
+      if (t === playerTank || !t.alive || t.team === playerTank.team) continue;
+      if (playerTank.position.distance(t.position) > TURRET_LOCK_ACQUIRE_RANGE) continue;
+      t.getCenterMassWorld(this._enemyCenter);
+      this._turretLockToTarget.sub2(this._enemyCenter, this._baseCamPos);
+      const dist = this._turretLockToTarget.length();
+      if (dist < 1) continue;
+      const dot = this._turretLockToTarget.dot(this._lookDir) / dist;
+      if (dot > d0) {
+        c2 = c1; d2 = d1;
+        c1 = c0; d1 = d0;
+        c0 = t; d0 = dot;
+      } else if (dot > d1) {
+        c2 = c1; d2 = d1;
+        c1 = t; d1 = dot;
+      } else if (dot > d2) {
+        c2 = t; d2 = dot;
+      }
+    }
+
+    const candidates = [c0, c1, c2];
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      if (!cand) break;
+      cand.getCenterMassWorld(this._enemyCenter);
+      this._turretLockToTarget.sub2(this._enemyCenter, this._baseCamPos);
+      const dist = this._turretLockToTarget.length();
+      if (dist < 1) continue;
+      this._turretLockToTarget.mulScalar(1 / dist);
+      const checkDist = Math.max(0.5, dist - cand.stats.hitRadius * 0.5 - 1.0);
+      const hit = world.raycastWorld(this._baseCamPos, this._turretLockToTarget, checkDist);
+      if (!hit || (hit.hitKind === 'obstacle' && Boolean(hit.obstacle?.lightCover) && hit.distance < 12)) {
+        return cand;
+      }
+    }
+    return null;
+  }
+
+  private updateTurretLock(
+    dt: number,
+    playerTank: TankEntity,
+    world: TerrainQuery,
+    allTanks: readonly TankEntity[]
+  ): void {
+    if (!playerTank.alive || this.droneMode || !canUseTurretLock(playerTank)) {
+      this.clearTurretLock();
+      this.pendingTurretLockToggle = false;
+      return;
+    }
+
+    if (this.pendingTurretLockToggle) {
+      this.pendingTurretLockToggle = false;
+      if (this._turretLockTarget) {
+        this.clearTurretLock();
+      } else {
+        const acquired = this.acquireTurretLockTarget(playerTank, world, allTanks);
+        if (acquired) {
+          this._turretLockTarget = acquired;
+          this._turretLockLosLostSec = 0;
+          this._turretLockLosTimer = 0;
+          this._turretLockRocketTimer = 0;
+          this._turretLockSmoothedVel.copy(acquired.velocity);
+        }
+      }
+    }
+
+    const target = this._turretLockTarget;
+    if (!target) return;
+
+    if (
+      !target.alive ||
+      target.team === playerTank.team ||
+      !allTanks.includes(target) ||
+      playerTank.position.distance(target.position) > TURRET_LOCK_DROP_RANGE
+    ) {
+      this.clearTurretLock();
+      return;
+    }
+
+    target.getCenterMassWorld(this._turretLockTargetCenter);
+
+    // 10 Hz continuous LOS validation from turret roof; drop lock after >3.0s blocked
+    this._turretLockLosTimer -= dt;
+    if (this._turretLockLosTimer <= 0) {
+      this._turretLockLosTimer = 0.1;
+      this._turretLockOrigin.set(playerTank.position.x, playerTank.position.y + 2.2, playerTank.position.z);
+      this._turretLockToTarget.sub2(this._turretLockTargetCenter, this._turretLockOrigin);
+      const dist = this._turretLockToTarget.length();
+      let blocked = false;
+      if (dist > 2) {
+        this._turretLockToTarget.mulScalar(1 / dist);
+        const checkDist = Math.max(0.5, dist - target.stats.hitRadius * 0.5 - 1.0);
+        const hit = world.raycastWorld(this._turretLockOrigin, this._turretLockToTarget, checkDist);
+        if (hit && !(hit.hitKind === 'obstacle' && Boolean(hit.obstacle?.lightCover) && hit.distance < 12)) {
+          blocked = true;
+        }
+      }
+      if (blocked) {
+        this._turretLockLosLostSec += 0.1;
+        if (this._turretLockLosLostSec > TURRET_LOCK_LOS_DROP_SEC) {
+          this.clearTurretLock();
+          return;
+        }
+      } else {
+        this._turretLockLosLostSec = 0;
+      }
+    }
+
+    const velAlpha = 1 - Math.exp(-8 * dt);
+    this._turretLockSmoothedVel.lerp(this._turretLockSmoothedVel, target.velocity, velAlpha);
+
+    const dualWeapon = Boolean(
+      playerTank.stats.hasMainCannon && playerTank.stats.salvoSize && playerTank.stats.hasCoaxMG
+    );
+    const activeShell = playerTank.activeShell;
+    const isGuidedSlot = Boolean(
+      ((dualWeapon && playerTank.selectedShellIndex === 0) || (!dualWeapon && playerTank.stats.salvoSize)) &&
+      activeShell.guidance
+    );
+
+    if (isGuidedSlot) {
+      // Guided missile mode (AA SAM / Humvee TOW / MLRS HEAT-SEEK): track target center mass directly
+      this._turretLockAimWorld.copy(this._turretLockTargetCenter);
+      this.turretLockLeadWorld.copy(this._turretLockTargetCenter);
+    } else if (activeShell.rocket) {
+      // Unguided rocket salvo (MLRS HE-ROCKET): solve ballistic rocket launch pitch
+      playerTank.getMuzzleWorld(this._turretLockMuzzlePos, this._turretLockMuzzleDir);
+      this._turretLockRocketTimer -= dt;
+      if (this._turretLockRocketTimer <= 0) {
+        this._turretLockRocketTimer = 0.2;
+        solveRocketAim(
+          this._turretLockMuzzlePos,
+          this._turretLockTargetCenter,
+          this._turretLockSmoothedVel,
+          activeShell,
+          playerTank.stats.gunMinPitch,
+          playerTank.stats.gunMaxPitch,
+          this._turretLockAimWorld
+        );
+      }
+      const rDist = this._turretLockMuzzlePos.distance(this._turretLockTargetCenter);
+      const rTof = clamp(rDist / 140, 0.2, 6);
+      this.turretLockLeadWorld.set(
+        this._turretLockTargetCenter.x + this._turretLockSmoothedVel.x * rTof,
+        this._turretLockTargetCenter.y + this._turretLockSmoothedVel.y * rTof,
+        this._turretLockTargetCenter.z + this._turretLockSmoothedVel.z * rTof
+      );
+    } else {
+      // Direct-fire cannon / IFV 30mm / AA 35mm / Humvee .50 cal: real-time ballistic lead + gravity drop
+      if (!playerTank.stats.hasMainCannon || (dualWeapon && playerTank.selectedShellIndex === 1)) {
+        playerTank.getCoaxWorld(this._turretLockMuzzlePos, this._turretLockMuzzleDir);
+      } else {
+        playerTank.getMuzzleWorld(this._turretLockMuzzlePos, this._turretLockMuzzleDir);
+      }
+      const leadSpeed = dualWeapon && playerTank.selectedShellIndex === 1
+        ? playerTank.stats.shells[1].muzzleSpeed
+        : activeShell.muzzleSpeed;
+      solveBallisticAim(
+        this._turretLockMuzzlePos,
+        this._turretLockTargetCenter,
+        this._turretLockSmoothedVel,
+        leadSpeed,
+        GRAVITY,
+        this._turretLockAimWorld
+      );
+      this.turretLockLeadWorld.copy(this._turretLockAimWorld);
+    }
   }
 
   /** Consume accumulated mouse pixel deltas for drone control. */
