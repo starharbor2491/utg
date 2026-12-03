@@ -30,6 +30,7 @@ export class HitCam {
   private activeReport: ShellHitXRayReport | null = null;
   private displayTimer = 0;
   private animElapsed = 0;
+  private finalFrameDrawn = false;
   private readonly TOTAL_DURATION = 5.2;
   private readonly REPLAY_DURATION = 0.92;
 
@@ -112,6 +113,7 @@ export class HitCam {
     this.rootEl.classList.add('is-active');
     this.displayTimer = report.killed ? 5.8 : this.TOTAL_DURATION;
     this.animElapsed = 0;
+    this.finalFrameDrawn = false;
     this.rootEl.style.display = 'flex';
     this.rootEl.style.opacity = '1';
 
@@ -191,7 +193,12 @@ export class HitCam {
       this.rootEl.style.opacity = (this.displayTimer / 0.45).toFixed(2);
     }
 
-    this.renderXRayCanvas(this.activeReport);
+    if (this.animElapsed < this.REPLAY_DURATION) {
+      this.renderXRayCanvas(this.activeReport);
+    } else if (!this.finalFrameDrawn) {
+      this.finalFrameDrawn = true;
+      this.renderXRayCanvas(this.activeReport);
+    }
   }
 
   private renderXRayCanvas(rep: ShellHitXRayReport): void {

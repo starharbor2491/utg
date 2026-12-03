@@ -9,7 +9,7 @@ import {
 import type { EffectsManager } from './Effects';
 import type { World } from './World';
 import type { ObstacleCollider, Team, VehicleClass, WreckKillInfo } from './types';
-import { instantiateTankRig, type LoadedGameAssets } from './AssetLoader';
+import { disposeRig, instantiateTankRig, type LoadedGameAssets } from './AssetLoader';
 import type { Tank } from './Tank';
 import { cylinder, Geo, geoFromMesh, icosahedron } from './engine/geometry';
 import { InstancedMesh, enableInstanceColor } from './engine/instancing';
@@ -68,8 +68,8 @@ function applyInvInertiaWorld(body: RigidBody, v: Vec3, out: Vec3): Vec3 {
   return applyQuat(out, body.quat);
 }
 
-interface ContactAccum { jnSum: number; deepPen: boolean }
-const _cacc: ContactAccum = { jnSum: 0, deepPen: false };
+interface ContactAccum { deepPen: boolean }
+const _cacc: ContactAccum = { deepPen: false };
 
 function applyTerrainContact(body: RigidBody, world: World, n: Vec3, lx: number, ly: number, lz: number, acc: ContactAccum): void {
   _local.set(lx, ly, lz);
@@ -91,7 +91,6 @@ function applyTerrainContact(body: RigidBody, world: World, n: Vec3, lx: number,
     _t2.cross(_r, _J);
     applyInvInertiaWorld(body, _t2, _t3);
     body.angVel.add(_t3);
-    acc.jnSum += jn;
   }
   _vC.cross(body.angVel, _r).add(body.vel);
   _t1.copy(_vC).addScaled(n, -_vC.dot(n));
@@ -124,7 +123,7 @@ function stepBody(body: RigidBody, world: World, h: number): void {
     body.quat.z + _dq.z * hq, body.quat.w + _dq.w * hq).normalize();
   world.getNormalAt(body.pos.x, body.pos.z, _n);
   if (_n.y < 0.35) _n.set(0, 1, 0);
-  _cacc.jnSum = 0; _cacc.deepPen = false;
+  _cacc.deepPen = false;
   const cps = body.contactPoints;
   if (cps && cps.length >= 9) {
     for (let i = 0; i < cps.length; i += 3) applyTerrainContact(body, world, _n, cps[i], cps[i + 1], cps[i + 2], _cacc);
@@ -158,7 +157,6 @@ function bodyTiltDeg(body: RigidBody, world: World): number {
 interface BakedEntry { geo: Geo; material: StandardMaterial }
 interface BakedPart {
   entries: BakedEntry[]; box: Box3; center: Vec3; half: Vec3; contacts: Float32Array;
-  whipComponents: number; whipDroppedTris: number;
 }
 interface TurretCollide { offset: Vec3; half: Vec3; tip: Vec3 | null }
 interface ClassGeo { hull: BakedPart; turret: BakedPart | null; turretCollide: TurretCollide | null; turretRestRel: Mat4 | null }
@@ -186,12 +184,14 @@ function normalizedMeshGeo(mi: MeshInstance, transform: Mat4): Geo {
 }
 
 function supportContacts(entries: BakedEntry[], center: Vec3): Float32Array {
-  const out = new Float32Array(98 * 3);
-  let write = 0;
-  // Fibonacci directions give a compact convex support set for terrain contacts.
+  const maxPts = 20;
+  const pts: number[] = [];
+  // Fibonacci directions give a compact deduplicated convex support set (<= 20 points).
   const golden = Math.PI * (3 - Math.sqrt(5));
-  for (let i = 0; i < 98; i++) {
-    const y = 1 - 2 * (i + 0.5) / 98, r = Math.sqrt(Math.max(0, 1 - y * y)), a = i * golden;
+  const dirs = 32;
+  const tolSq = 0.08 * 0.08;
+  for (let i = 0; i < dirs && pts.length < maxPts * 3; i++) {
+    const y = 1 - 2 * (i + 0.5) / dirs, r = Math.sqrt(Math.max(0, 1 - y * y)), a = i * golden;
     const dx = Math.cos(a) * r, dy = y, dz = Math.sin(a) * r;
     let best = -Infinity, bx = 0, by = 0, bz = 0;
     for (const e of entries) {
@@ -201,9 +201,15 @@ function supportContacts(entries: BakedEntry[], center: Vec3): Float32Array {
         if (dot > best) { best = dot; bx = p[j]; by = p[j + 1]; bz = p[j + 2]; }
       }
     }
-    out[write++] = bx - center.x; out[write++] = by - center.y; out[write++] = bz - center.z;
+    const lx = bx - center.x, ly = by - center.y, lz = bz - center.z;
+    let dup = false;
+    for (let k = 0; k < pts.length; k += 3) {
+      const ex = pts[k] - lx, ey = pts[k + 1] - ly, ez = pts[k + 2] - lz;
+      if (ex * ex + ey * ey + ez * ez < tolSq) { dup = true; break; }
+    }
+    if (!dup) pts.push(lx, ly, lz);
   }
-  return out;
+  return new Float32Array(pts);
 }
 
 function bakePart(meshes: MeshInstance[], spaceWorldInv: Mat4): BakedPart {
@@ -225,7 +231,7 @@ function bakePart(meshes: MeshInstance[], spaceWorldInv: Mat4): BakedPart {
   if (box.isEmpty()) box.set(new Vec3(-0.5, 0, -0.5), new Vec3(0.5, 1, 0.5));
   const center = box.getCenter(new Vec3()), half = box.getSize(new Vec3()).mulScalar(0.5);
   for (const e of entries) e.geo.translate(-center.x, -center.y, -center.z);
-  return { entries, box, center, half, contacts: supportContacts(entries, center), whipComponents: 0, whipDroppedTris: 0 };
+  return { entries, box, center, half, contacts: supportContacts(entries, center) };
 }
 
 function bakeBoundsOnly(meshes: MeshInstance[], inv: Mat4, out: Box3): void {
@@ -286,7 +292,7 @@ interface Debris {
   wx: number; wy: number; wz: number; sx: number; sy: number; sz: number; radius: number;
   age: number; life: number; emitAccum: number; cr: number; cg: number; cb: number;
 }
-const _dq2 = new Quat(), _wq = new Quat(), _sm = new Mat4();
+const _dq2 = new Quat(), _wq = new Quat();
 const _sv = new Vec3(), _sq = new Quat(), _dn = new Vec3();
 
 function makeShardGeometry(seed: number): Geo {
@@ -357,12 +363,15 @@ export class DestructionManager {
     const tank = info.tank as Tank, cls = tank.stats.vehicleClass, team = tank.team;
     let wreck = this.wrecks.find((w) => !w.active);
     if (!wreck) {
-      if (this.wrecks.filter((w) => w.active).length >= WRECK_POOL_MAX) {
+      if (this.wrecks.length >= WRECK_POOL_MAX) {
         let oldest: Wreck | null = null;
-        for (const w of this.wrecks) if (w.active && (!oldest || w.age > oldest.age)) oldest = w;
-        if (oldest) this._beginSink(oldest);
+        for (const w of this.wrecks) if (!oldest || w.age > oldest.age) oldest = w;
+        wreck = oldest!;
+        this._recycle(wreck);
+      } else {
+        wreck = this._createWreckRecord();
+        this.wrecks.push(wreck);
       }
-      wreck = this._createWreckRecord(); this.wrecks.push(wreck);
     }
     const t0 = performance.now();
     const geo = this._ensureGeoCached(cls, team, tank);
@@ -541,6 +550,8 @@ export class DestructionManager {
   public async prewarmWrecksAndVehicles(app: AppBase, scene: Entity, camera: Entity, assets: LoadedGameAssets): Promise<void> {
     const classes: VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache', 'f22'];
     const warm = group('shader_prewarm', scene);
+    const tempRigs: ReturnType<typeof instantiateTankRig>[] = [];
+    const tempWrecks: Wreck[] = [];
     let slot = 0;
     for (const cls of classes) for (const team of ['blue', 'red'] as Team[]) {
       const rig = instantiateTankRig(assets, cls, team);
@@ -549,13 +560,20 @@ export class DestructionManager {
       this._buildWreckMeshes(wreck, geo, { tank: fake, hitPoint: new Vec3(0, 1.1, 0), shellDir: null, weapon: 'cannon', damage: 999, catastrophic: true } as WreckKillInfo);
       const ox = (slot % 5) * 7 - 14, oz = Math.floor(slot / 5) * 7 - 10;
       rig.root.setLocalPosition(ox, 0, oz); wreck.group.setLocalPosition(ox + 3.5, 0, oz + 3.5);
-      warm.addChild(rig.root); warm.addChild(wreck.group); slot++;
+      warm.addChild(rig.root); warm.addChild(wreck.group);
+      tempRigs.push(rig); tempWrecks.push(wreck);
+      slot++;
     }
     applyQuat(_t1.set(0, 0, -26), camera.getRotation());
     warm.setPosition(_t1.add(camera.getPosition()));
     for (const im of this.debrisMeshes) { im.count = 1; im.update(); }
     app.renderNextFrame = true; app.render();
     for (const im of this.debrisMeshes) { im.count = 0; im.update(); }
+    for (const rig of tempRigs) disposeRig(rig);
+    for (const wreck of tempWrecks) {
+      for (const b of wreck.burnEntries) b.material.destroy();
+      wreck.burnEntries.length = 0;
+    }
     warm.destroy();
     await Promise.resolve();
   }
@@ -563,6 +581,7 @@ export class DestructionManager {
   private _buildWreckMeshes(wreck: Wreck, geo: ClassGeo, info: WreckKillInfo): void {
     const tank = info.tank as Tank;
     for (const child of [...wreck.group.children]) child.destroy();
+    for (const b of wreck.burnEntries) b.material.destroy();
     wreck.burnEntries.length = 0; wreck.hullNode = group('wreck_hull', wreck.group);
     const rootInv = _m1.copy(tank.root.getWorldTransform()).invert(), turretInv = new Mat4().copy(tank.rig.turretPivot.getWorldTransform()).invert();
     const hullHit = applyMat4(new Vec3(info.hitPoint.x, info.hitPoint.y, info.hitPoint.z), rootInv);
@@ -799,6 +818,9 @@ export class DestructionManager {
   }
   private _recycle(wreck: Wreck): void {
     wreck.active = false; wreck.state = 'dead'; wreck.group.enabled = false;
+    for (const child of [...wreck.group.children]) child.destroy();
+    for (const b of wreck.burnEntries) b.material.destroy();
+    wreck.burnEntries.length = 0;
     if (wreck.obstacle) { this.world.removeObstacle(wreck.obstacle); wreck.obstacle = null; }
   }
 

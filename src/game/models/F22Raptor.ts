@@ -1339,6 +1339,8 @@ export function buildF22RaptorRig(team: Team): InstantiatedTankRig {
     }
   };
 
+  updatePlumes(0);
+
   return {
     root,
     hullTiltGroup,
@@ -1359,9 +1361,6 @@ export function buildF22RaptorRig(team: Team): InstantiatedTankRig {
       if (!gearExplicit) {
         const rootY = root.getLocalPosition().y;
         setVisible(gearGroup, rootY <= 12);
-      }
-      if (lastThrottle > 0.28) {
-        updatePlumes(lastThrottle);
       }
     },
     setGear(deployed) {

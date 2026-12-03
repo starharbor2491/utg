@@ -35,8 +35,7 @@ export function buildAntiAirRig(team: Team): InstantiatedTankRig {
   const lensMat = mat('#d9cf98', 0.28, 0.36, { emissive: '#8d7d3c', emissiveIntensity: 0.55 });
   const tailMat = mat('#6e251e', 0.34, 0.14, { emissive: '#5e1612', emissiveIntensity: 0.42 });
   const radarFace = mat(isBlue ? '#7a8a7e' : '#96866a', 0.5, 0.45, { envIntensity: 1.1 });
-  const missileMat = mat('#c8c4b2', 0.42, 0.38);
-  const bandMat = mat(isBlue ? '#4e7794' : '#a85d44', 0.48, 0.3);
+  const missileMat = mat('#ffffff', 0.44, 0.35, { vertexColors: true });
 
   const hull = new GeoBucket();
 
@@ -155,10 +154,10 @@ export function buildAntiAirRig(team: Team): InstantiatedTankRig {
   const gunB = new GeoBucket();
   const rocketMeshes: Entity[] = [];
   const samGeo = Geo.merge([
-    cylinder(0.068, 0.068, 1.15, 14).rotateX(Math.PI / 2).translate(0, 0, -0.12),
-    cone(0.068, 0.26, 14).rotateX(Math.PI / 2).translate(0, 0, 0.58),
+    cylinder(0.068, 0.068, 1.15, 12).rotateX(Math.PI / 2).translate(0, 0, -0.12).setColor('#c8c4b2'),
+    cone(0.068, 0.26, 12).rotateX(Math.PI / 2).translate(0, 0, 0.58).setColor('#c8c4b2'),
+    cylinder(0.071, 0.071, 0.06, 12).rotateX(Math.PI / 2).translate(0, 0, 0.28).setColor(isBlue ? '#4e7794' : '#a85d44'),
   ])!;
-  const bandGeo = cylinder(0.071, 0.071, 0.06, 14).rotateX(Math.PI / 2);
 
   for (const sx of [-1, 1]) {
     const gx = sx * 1.04;
@@ -182,8 +181,6 @@ export function buildAntiAirRig(team: Team): InstantiatedTankRig {
       const sam = group(`aa_sam_${rocketMeshes.length}`, gunRecoilGroup);
       sam.setLocalPosition(px, ty, 0.14);
       meshNode(samGeo, missileMat, sam, { castShadows: true, receiveShadows: true });
-      const bNode = meshNode(bandGeo, bandMat, sam, { castShadows: false, receiveShadows: false });
-      bNode.setLocalPosition(0, 0, 0.28);
       rocketMeshes.push(sam);
     }
   }

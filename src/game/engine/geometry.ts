@@ -28,12 +28,6 @@ export interface GeoAttribute {
   semantic?: string;
 }
 
-export interface GeoGroup {
-  start: number;
-  count: number;
-  materialIndex: number;
-}
-
 const _v = new Vec3();
 const _q = new Quat();
 const _m = new Mat4();
@@ -47,7 +41,6 @@ export class Geo {
   colors: number[] | null = null;
   indices: number[];
   readonly attributes = new Map<string, GeoAttribute>();
-  readonly groups: GeoGroup[] = [];
   private gpuMesh: Mesh | null = null;
 
   constructor(positions: number[] = [], normals: number[] = [], uvs: number[] = [], indices: number[] = []) {
@@ -71,7 +64,6 @@ export class Geo {
     for (const [name, a] of this.attributes) {
       g.attributes.set(name, { data: new Float32Array(a.data), components: a.components, semantic: a.semantic });
     }
-    g.groups.push(...this.groups.map((g) => ({ ...g })));
     return g;
   }
 
@@ -130,12 +122,6 @@ export class Geo {
       this.normals[i] = _v.x; this.normals[i + 1] = _v.y; this.normals[i + 2] = _v.z;
     }
     return this;
-  }
-
-  transform(x: number, y: number, z: number, rx: number, ry: number, rz: number, sx = 1, sy = 1, sz = 1): this {
-    const q = new Quat().setFromEulerAngles(rx * 180 / Math.PI, ry * 180 / Math.PI, rz * 180 / Math.PI);
-    _m.setTRS(new Vec3(x, y, z), q, new Vec3(sx, sy, sz));
-    return this.applyMatrix(_m);
   }
 
   computeNormals(): this {
@@ -224,11 +210,6 @@ export class Geo {
     return out.makeEmpty().expandByPositions(this.positions);
   }
 
-  addGroup(start: number, count: number, materialIndex: number): this {
-    this.groups.push({ start, count, materialIndex });
-    return this;
-  }
-
   toMesh(): Mesh {
     if (this.gpuMesh?.vertexBuffer) return this.gpuMesh;
     const mesh = new Mesh(getDevice());
@@ -248,12 +229,12 @@ export class Geo {
     return mesh;
   }
 
-  static merge(geometries: Geo[], useGroups = false): Geo | null {
+  static merge(geometries: Geo[]): Geo | null {
     if (!geometries.length) return null;
     const out = new Geo();
-    let hasNormals = geometries.some((g) => g.normals.length > 0);
-    let hasUvs = geometries.some((g) => g.uvs.length > 0);
-    let hasColors = geometries.some((g) => !!g.colors);
+    const hasNormals = geometries.some((g) => g.normals.length > 0);
+    const hasUvs = geometries.some((g) => g.uvs.length > 0);
+    const hasColors = geometries.some((g) => !!g.colors);
     if (hasColors) out.colors = [];
     for (const source of geometries) {
       const g = source.indices.length ? source : source.clone();
@@ -269,9 +250,7 @@ export class Geo {
       if (hasColors) {
         for (let i = 0; i < g.vertexCount; i++) out.colors!.push(...(g.colors ? g.colors.slice(i * 4, i * 4 + 4) : [1, 1, 1, 1]));
       }
-      const start = out.indices.length;
       for (const i of g.indices) out.indices.push(i + offset);
-      if (useGroups) out.groups.push({ start, count: g.indices.length, materialIndex: out.groups.length });
     }
     return out;
   }
@@ -505,30 +484,6 @@ export abstract class Curve3 {
   }
 }
 
-export class LineCurve3 extends Curve3 {
-  constructor(private a: Vec3, private b: Vec3) { super(); }
-  getPoint(t: number, out = new Vec3()): Vec3 { return out.lerp(this.a, this.b, t); }
-}
-
-export class QuadraticBezierCurve3 extends Curve3 {
-  constructor(private a: Vec3, private b: Vec3, private c: Vec3) { super(); }
-  getPoint(t: number, out = new Vec3()): Vec3 {
-    const u = 1 - t;
-    return out.set(u * u * this.a.x + 2 * u * t * this.b.x + t * t * this.c.x,
-      u * u * this.a.y + 2 * u * t * this.b.y + t * t * this.c.y,
-      u * u * this.a.z + 2 * u * t * this.b.z + t * t * this.c.z);
-  }
-}
-
-export class CubicBezierCurve3 extends Curve3 {
-  constructor(private a: Vec3, private b: Vec3, private c: Vec3, private d: Vec3) { super(); }
-  getPoint(t: number, out = new Vec3()): Vec3 {
-    const u = 1 - t;
-    const coeff = (a: number, b: number, c: number, d: number) => u ** 3 * a + 3 * u * u * t * b + 3 * u * t * t * c + t ** 3 * d;
-    return out.set(coeff(this.a.x, this.b.x, this.c.x, this.d.x), coeff(this.a.y, this.b.y, this.c.y, this.d.y), coeff(this.a.z, this.b.z, this.c.z, this.d.z));
-  }
-}
-
 /** Three's uniform Catmull-Rom formulation, including its configurable tension. */
 export class CatmullRomCurve3 extends Curve3 {
   constructor(private points: Vec3[], public closed = false, private curveType = 'centripetal', private tension = 0.5) { super(); }
@@ -749,10 +704,6 @@ export function extrude(shapes: Shape | Shape[], options: ExtrudeOptions = {}): 
   return out;
 }
 
-export function shapeGeo(shape: Shape | Shape[]): Geo {
-  return extrude(shape, { depth: 0, bevelEnabled: false });
-}
-
 function polyhedron(vertices: number[], indices: number[], radius: number, detail: number): Geo {
   let triangles: [Vec3, Vec3, Vec3][] = [];
   for (let i = 0; i < indices.length; i += 3) {
@@ -780,10 +731,6 @@ export function icosahedron(radius = 1, detail = 0): Geo {
   const t = (1 + Math.sqrt(5)) / 2;
   return polyhedron([-1, t, 0, 1, t, 0, -1, -t, 0, 1, -t, 0, 0, -1, t, 0, 1, t, 0, -1, -t, 0, 1, -t, t, 0, -1, t, 0, 1, -t, 0, -1, -t, 0, 1],
     [0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1], radius, detail);
-}
-
-export function octahedron(radius = 1, detail = 0): Geo {
-  return polyhedron([1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1], [0, 2, 4, 0, 4, 3, 0, 3, 5, 0, 5, 2, 1, 4, 2, 1, 3, 4, 1, 5, 3, 1, 2, 5], radius, detail);
 }
 
 export function dodecahedron(radius = 1, detail = 0): Geo {

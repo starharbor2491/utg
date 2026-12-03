@@ -1,9 +1,10 @@
-import type { Entity, Material } from 'playcanvas';
+import type { Entity } from 'playcanvas';
 import type { InstantiatedTankRig } from '../AssetLoader';
-import { circle, cylinder, type Geo, roundedBox, torus } from '../engine/geometry';
+import { circle, cylinder, roundedBox, torus } from '../engine/geometry';
 import { standard } from '../engine/materials';
 import { setLocalEulerRad, Vec3 } from '../engine/math';
-import { findByName, group, meshNode, userData } from '../engine/scene';
+import { findByName, group, userData } from '../engine/scene';
+import { GeoBucket } from './GeoBucket';
 import type { Team } from '../types';
 
 export function buildLittleBirdRig(team: Team, airframe: Entity): InstantiatedTankRig {
@@ -24,27 +25,24 @@ export function buildLittleBirdRig(team: Team, airframe: Entity): InstantiatedTa
   turretPivot.setLocalPosition(turretRestPos);
   const gunPivot = group('littlebird_gun', turretPivot), gunRecoilGroup = group('littlebird_recoil', gunPivot);
   const muzzleNode = group('muzzle_datum', gunRecoilGroup), coaxNode = group('coax_datum', gunRecoilGroup);
-  const part = (geo: Geo, mat: Material, x: number, y: number, z: number) => {
-    const node = meshNode(geo, mat, gunRecoilGroup, { castShadows: true, receiveShadows: true });
-    node.setLocalPosition(x, y, z);
-    return node;
-  };
   coaxNode.setLocalPosition(-1.27, 0, 0.66);
   muzzleNode.setLocalPosition(1.27, 0, 0.65);
-  part(roundedBox(0.21, 0.21, 0.52, 2, 0.037), steel, -1.27, 0, 0);
+  const wep = new GeoBucket();
+  wep.put(steel, roundedBox(0.21, 0.21, 0.52, 2, 0.037), -1.27, 0, 0);
   const barrel = cylinder(0.015, 0.018, 0.44, 8).rotateX(Math.PI / 2);
   for (let i = 0; i < 6; i++) {
     const a = i * Math.PI / 3;
-    part(barrel, steel, -1.27 + Math.cos(a) * 0.053, Math.sin(a) * 0.053, 0.42);
+    wep.put(steel, barrel, -1.27 + Math.cos(a) * 0.053, Math.sin(a) * 0.053, 0.42);
   }
-  part(cylinder(0.23, 0.23, 0.9, 20).rotateX(Math.PI / 2), paint, 1.27, 0, 0.19);
-  part(circle(0.218, 24), dark, 1.27, 0, 0.646);
-  const tube = torus(0.045, 0.009, 7, 12);
-  part(tube, steel, 1.27, 0, 0.653);
+  wep.put(paint, cylinder(0.23, 0.23, 0.9, 18).rotateX(Math.PI / 2), 1.27, 0, 0.19);
+  wep.put(dark, circle(0.218, 18), 1.27, 0, 0.646);
+  const tube = torus(0.045, 0.009, 6, 12);
+  wep.put(steel, tube, 1.27, 0, 0.653);
   for (let i = 0; i < 6; i++) {
     const a = i * Math.PI / 3;
-    part(tube, steel, 1.27 + Math.cos(a) * 0.129, Math.sin(a) * 0.129, 0.653);
+    wep.put(steel, tube, 1.27 + Math.cos(a) * 0.129, Math.sin(a) * 0.129, 0.653);
   }
+  wep.flush(gunRecoilGroup);
   let mainAngle = 0, tailAngle = 0;
   return {
     root, hullTiltGroup, visualRoot, turretPivot, turretRestPos, gunPivot, gunRecoilGroup, muzzleNode, coaxNode,

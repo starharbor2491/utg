@@ -1,5 +1,5 @@
 import type { Entity } from 'playcanvas';
-import { instantiateTankRig, type InstantiatedTankRig, type LoadedGameAssets } from './AssetLoader';
+import { disposeRig, instantiateTankRig, type InstantiatedTankRig, type LoadedGameAssets } from './AssetLoader';
 import { applyMat4, applyQuat, Box3, clamp, damp, degToRad, lerp, Mat4, negate, Quat, quatFromEuler, setLocalEulerRad, transformDirection, Vec3, worldToLocal } from './engine/math';
 import { setVisible, userData } from './engine/scene';
 import { AIRCRAFT_ROTATION_GAIN } from './types';
@@ -706,44 +706,7 @@ function wrapAnglePi(a: number): number {
   return r - Math.PI;
 }
 
-function intersectRayAABB(
-  ox: number,
-  oy: number,
-  oz: number,
-  dx: number,
-  dy: number,
-  dz: number,
-  maxLen: number,
-  min: readonly [number, number, number],
-  max: readonly [number, number, number]
-): number | null {
-  let tMin = 0;
-  let tMax = maxLen;
-
-  const axes: [number, number, number, number][] = [
-    [ox, dx, min[0], max[0]],
-    [oy, dy, min[1], max[1]],
-    [oz, dz, min[2], max[2]],
-  ];
-
-  for (const [o, d, bMin, bMax] of axes) {
-    if (Math.abs(d) < 1e-6) {
-      if (o < bMin || o > bMax) return null;
-    } else {
-      let t1 = (bMin - o) / d;
-      let t2 = (bMax - o) / d;
-      if (t1 > t2) {
-        const tmp = t1;
-        t1 = t2;
-        t2 = tmp;
-      }
-      tMin = Math.max(tMin, t1);
-      tMax = Math.min(tMax, t2);
-      if (tMin > tMax) return null;
-    }
-  }
-  return tMin;
-}
+const _nearObsScratch: import('./types').ObstacleCollider[] = [];
 
 const MODULE_LABELS: Record<ModuleId, { label: string; damagedEffect: string; destroyedEffect: string }> = {
   engine: { label: 'ENGINE', damagedEffect: 'POWER LOSS (-40%)', destroyedEffect: 'DESTROYED (IMMOBILE)' },
@@ -1367,11 +1330,7 @@ export class Tank implements TankEntity {
     const reloadMult =
       (launcherSt === 'damaged' ? 2 : 1) *
       (loaderSt === 'destroyed' ? 1.6 : loaderSt === 'damaged' ? 1.43 : 1);
-    const ringSt = mst('turret_ring');
-    const turretTraverseMult =
-      (ringSt === 'destroyed' ? 0 : ringSt === 'damaged' ? 0.5 : 1) * (mst('gunner') === 'damaged' ? 0.7 : 1);
     const canFirePrimary = !primaryOut && !gunnerOut;
-    void primarySt;
 
     if (this.stats.infiniteMG) {
       this.mgHeat = 0;
@@ -2227,9 +2186,17 @@ export class Tank implements TankEntity {
   private resolveCollisions(world: TerrainQuery, allTanks: readonly Tank[]): void {
     this.enforceEnemyBaseDome(world, false);
     const myR = this.stats.collisionRadius;
-    const obstacles = world.getObstacles();
+    let obstacles: readonly import('./types').ObstacleCollider[];
+    let obsCount: number;
+    if (world.queryObstaclesCircle) {
+      obsCount = world.queryObstaclesCircle(this.position.x, this.position.z, myR + 12, _nearObsScratch);
+      obstacles = _nearObsScratch;
+    } else {
+      obstacles = world.getObstacles();
+      obsCount = obstacles.length;
+    }
 
-    for (let i = 0; i < obstacles.length; i++) {
+    for (let i = 0; i < obsCount; i++) {
       const obs = obstacles[i];
       if (obs.destroyed) continue;
       const dx = this.position.x - obs.x;
@@ -2741,7 +2708,6 @@ export class Tank implements TankEntity {
     const penGate = (spec.penMm ?? 0) * 0.5;
     const anchor = new Vec3();
     const toBlast = new Vec3();
-    const dirLocal = new Vec3();
     const partObj = (p: 'hull' | 'turret') => (p === 'hull' ? this.rig.hullTiltGroup : this.rig.turretPivot);
     for (const rt of this.modules.values()) {
       if (rt.integrity <= 0) continue;
@@ -2952,8 +2918,6 @@ export class Tank implements TankEntity {
                 .addScaled(basisA, Math.cos(ang) * spread)
                 .addScaled(basisB, Math.sin(ang) * spread)
                 .normalize();
-              const before = hitModules.size;
-              void before;
               // record ray for xray
               spallRays.push({
                 start: [spallOrigin.x, spallOrigin.y, spallOrigin.z],
@@ -2993,14 +2957,11 @@ export class Tank implements TankEntity {
       if (spec && spec.splashDamage > 0 && spec.splashRadius > 0 && !hasBlast) {
         this._applyBlast(hitWorldPos, spec.splashRadius, spec);
       }
-    } else if (spec && spec.splashDamage > 0 && hasBlast) {
-      // already applied above
     }
 
     // ---------- apply accumulated module damage ----------
-    const destroyedNow: ModuleId[] = [];
     for (const [id, rec] of hitModules) {
-      if (this._damageModule(id, rec.dmg)) destroyedNow.push(id);
+      this._damageModule(id, rec.dmg);
     }
     if (!this.alive) {
       this._inTakeDamage = false;
@@ -3013,7 +2974,6 @@ export class Tank implements TankEntity {
     if (this.dbgTakeDamage) { this.dbgTakeDamage.entryPart = entryPart; this.dbgTakeDamage.penetrated = penetrated; this.dbgTakeDamage.ricochet = ricochet; this.dbgTakeDamage.armorZone = armorZone; this.dbgTakeDamage.modulesHit = hitModules.size; this.dbgTakeDamage.applied = this.dbgDamageCalls; }
     this._inTakeDamage = false;
     this._finishDamageReport(armorZone, weapon, spec, hitModules, spallRays, ex, ey, ez, penEnd, entryPart, ricochet, penetrated);
-    void destroyedNow;
     void attackerPos;
     return killed;
   }
@@ -3301,5 +3261,12 @@ export class Tank implements TankEntity {
     this._dkDamage = 9999;
     this._dkShellSpec = this.stats.shells[0];
     this.killTank(catastrophic);
+  }
+
+  /** Releases all GPU buffers, owned materials, procedural meshes, and entities for this vehicle. */
+  public dispose(): void {
+    this.onDestroyed = null;
+    this.onKillEvent = null;
+    disposeRig(this.rig);
   }
 }

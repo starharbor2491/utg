@@ -45,7 +45,6 @@ const DEG_TO_RAD = Math.PI / 180;
 const BORE_RING_RADIUS = 25;
 const BORE_RING_CIRCUMFERENCE = TWO_PI * BORE_RING_RADIUS;
 
-const HP_SEGMENT_COUNT = 16;
 const FEED_POOL_SIZE = 6;
 
 const BRIEFING_VEHICLES: readonly { id: VehicleClass; name: string; armament: string; note: string }[] = [
@@ -211,6 +210,12 @@ export class HUD {
   private readonly turretLeadEl: HTMLDivElement;
   private lastTurretTrackText = '';
   private fpvEl: HTMLDivElement | null = null;
+  private fpvSpdEl: HTMLElement | null = null;
+  private fpvAltEl: HTMLElement | null = null;
+  private fpvRngEl: HTMLElement | null = null;
+  private fpvTagEl: HTMLElement | null = null;
+  private fpvPayloadEl: HTMLElement | null = null;
+  private fpvCooldownEl: HTMLElement | null = null;
   private readonly killBannerEl: HTMLDivElement;
   private readonly damageArcEl: HTMLDivElement;
 
@@ -219,7 +224,6 @@ export class HUD {
   private readonly pdHullGroupEl: SVGGElement;
   private readonly pdTurretGroupEl: SVGGElement;
   private readonly hpReadoutEl: HTMLSpanElement;
-  private readonly hpSegEls: HTMLDivElement[] = [];
   private partsRowsEl: HTMLDivElement | null = null;
   private fireStripEl: HTMLDivElement | null = null;
   private lastPartsKey = '';
@@ -230,7 +234,6 @@ export class HUD {
   private pdGunEls: SVGElement[] = [];
   private hitResultEl: HTMLDivElement | null = null;
   private respawnReasonEl: HTMLSpanElement | null = null;
-  private lastRespawnReason = '';
   private readonly speedNumEl: HTMLSpanElement;
   private readonly cannonStatusEl: HTMLSpanElement;
   private readonly cannonBarFillEl: HTMLDivElement;
@@ -280,6 +283,7 @@ export class HUD {
   private roomForm?: HTMLFormElement;
   private roomExit?: HTMLButtonElement;
   private roomCode?: HTMLOutputElement;
+  private resetBriefingUi?: () => void;
   private readonly engageMainTextEl: HTMLSpanElement;
   private readonly engageSubTextEl: HTMLSpanElement;
 
@@ -492,6 +496,21 @@ export class HUD {
     this.syncEngageButton();
   }
 
+  /** Cleanly resets briefing/menu state back to the initial start screen without reloading the page. */
+  public resetToStart(): void {
+    this.mode = 'free';
+    this.roomState = 'idle';
+    this.duelBattle = false;
+    this.hasDeployed = false;
+    this.lobbyState = { localReady: false, opponentReady: false, countdown: 0, starting: false };
+    this.briefingBackdropEl.classList.remove('is-pause');
+    this.briefingBackdropEl.querySelector('h1')!.textContent = 'Untitled Tank Game';
+    this.resetBriefingUi?.();
+    this.setRoomStatus('idle');
+    this.setBriefingVisible(true);
+    this.syncEngageButton();
+  }
+
   private syncEngageButton(): void {
     const duel = this.mode === 'duel';
     const connected = this.roomState === 'connected';
@@ -569,11 +588,13 @@ export class HUD {
     this.updateDamageEffects(telemetry);
     if (!fpv) this.updateVehiclePanel(telemetry);
 
-    // Throttle 2D minimap canvas redraw to ~30 Hz to save CPU
-    this.radarAccum += safeDt;
-    if (this.radarAccum >= 0.032) {
-      this.radarAccum = 0;
-      this.drawCartographicRadar(telemetry);
+    // Throttle 2D minimap canvas redraw to ~30 Hz and skip while briefing menu is open
+    if (!this.briefingVisible) {
+      this.radarAccum += safeDt;
+      if (this.radarAccum >= 0.032) {
+        this.radarAccum = 0;
+        this.drawCartographicRadar(telemetry);
+      }
     }
 
     this.updateRespawnBanner(telemetry);
@@ -597,20 +618,24 @@ export class HUD {
         <div class="fcs-fpv-row"><span class="fcs-fpv-payload">NEXT</span><span class="fcs-fpv-val fcs-fpv-cooldown">9 s</span></div>
       </div>
       <div class="fcs-fpv-x"></div>`;
+    this.fpvSpdEl = el.querySelector('.fcs-fpv-spd');
+    this.fpvAltEl = el.querySelector('.fcs-fpv-alt');
+    this.fpvRngEl = el.querySelector('.fcs-fpv-rng');
+    this.fpvTagEl = el.querySelector('.fcs-fpv-tag');
+    this.fpvPayloadEl = el.querySelector('.fcs-fpv-payload');
+    this.fpvCooldownEl = el.querySelector('.fcs-fpv-cooldown');
     return el;
   }
 
   private updateFpvOverlay(f: NonNullable<HUDTelemetry['fpv']>): void {
-    const root = this.fpvEl;
-    if (!root) return;
-    (root.querySelector('.fcs-fpv-spd') as HTMLElement).textContent = `${f.speedKmh} km/h`;
-    (root.querySelector('.fcs-fpv-alt') as HTMLElement).textContent = `${f.altM} m`;
-    (root.querySelector('.fcs-fpv-rng') as HTMLElement).textContent = `${f.rangeM} m`;
+    if (!this.fpvEl) return;
+    if (this.fpvSpdEl) this.fpvSpdEl.textContent = `${f.speedKmh} km/h`;
+    if (this.fpvAltEl) this.fpvAltEl.textContent = `${f.altM} m`;
+    if (this.fpvRngEl) this.fpvRngEl.textContent = `${f.rangeM} m`;
     const gun = f.kind === 'gun';
-    root.querySelector('.fcs-fpv-tag')!.textContent = gun ? 'GUN DRONE' : 'FPV';
-    root.querySelector('.fcs-fpv-payload')!.textContent = gun ? 'HEALTH' : 'NEXT';
-    root.querySelector('.fcs-fpv-cooldown')!.textContent = gun ? `${f.healthPercent}%` : f.cooldown > 0 ? `${Math.ceil(f.cooldown)} s` : 'Ready';
-
+    if (this.fpvTagEl) this.fpvTagEl.textContent = gun ? 'GUN DRONE' : 'FPV';
+    if (this.fpvPayloadEl) this.fpvPayloadEl.textContent = gun ? 'HEALTH' : 'NEXT';
+    if (this.fpvCooldownEl) this.fpvCooldownEl.textContent = gun ? `${f.healthPercent}%` : f.cooldown > 0 ? `${Math.ceil(f.cooldown)} s` : 'Ready';
   }
 
   private updateScoreboard(t: HUDTelemetry): void {
@@ -2569,6 +2594,16 @@ export class HUD {
       sub.textContent = 'Two players online. Share a room code with a friend.';
       this.setRoomStatus('idle');
     });
+    this.resetBriefingUi = () => {
+      modes.hidden = false;
+      freeBtn.setAttribute('aria-pressed', 'true');
+      duelBtn.setAttribute('aria-pressed', 'false');
+      room.hidden = true;
+      teamPicker.hidden = false;
+      input.value = '';
+      input.setCustomValidity('');
+      sub.textContent = teamSubText(activeTeamSize);
+    };
 
     // Vehicle Class Selector
     const classSection = document.createElement('div');

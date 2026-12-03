@@ -1,6 +1,6 @@
 import { clamp, degToRad, Vec3 } from './engine/math';
 import { GRAVITY, solveBallisticAim, solveRocketAim } from './Ballistics';
-import type { TankEntity, TankIntent, Team, TerrainQuery, VehicleClass } from './types';
+import type { ObstacleCollider, TankEntity, TankIntent, Team, TerrainQuery, VehicleClass } from './types';
 
 export type BotAIState = 'advance' | 'engage_approach' | 'strafe_orbit' | 'evade_reverse';
 
@@ -67,9 +67,7 @@ interface BotBrain {
 
   advanceX: number;
   advanceZ: number;
-  laneX: number;
 
-  targetId: string | null;
   target: TankEntity | null;
   retargetTimer: number;
   lastAttackerId: string | null;
@@ -77,7 +75,6 @@ interface BotBrain {
   smoothedTargetVel: Vec3;
   lastTargetPos: Vec3;
 
-  alertTimer: number;
   losLockTimer: number;
   losScanTimer: number;
   losClearCached: boolean;
@@ -113,6 +110,7 @@ export class BotAIManager {
   private readonly _wanderRight = new Vec3();
   private readonly _candPool: { t: TankEntity | null; d: number }[] = [];
   private readonly _scratchPos = new Vec3();
+  private readonly _nearObstacles: ObstacleCollider[] = [];
 
   constructor(baseCenters: Record<Team, { x: number; z: number }>) {
     this.baseCenters = baseCenters;
@@ -122,24 +120,11 @@ export class BotAIManager {
   }
 
   /**
-   * Returns true if the specified bot currently has a live target.
-   */
-  public isAlerted(botId: string): boolean {
-    const brain = this.brains.get(botId);
-    return Boolean(brain && brain.wasAlive && brain.target !== null);
-  }
-
-  public getState(botId: string): BotAIState {
-    return this.brains.get(botId)?.state ?? 'advance';
-  }
-
-  /**
    * Alert hook fired by the match when this bot takes damage.
    */
   public notifyDamaged(botId: string, attackerId: string | null): void {
     const brain = this.brains.get(botId);
     if (brain) {
-      brain.alertTimer = 16.0;
       brain.lastAttackerId = attackerId;
       brain.lastAttackedAt = this.clock;
     }
@@ -168,15 +153,12 @@ export class BotAIManager {
         flipCooldown: 0,
         advanceX: ADVANCE_LANES[Math.floor(seed * ADVANCE_LANES.length) % ADVANCE_LANES.length],
         advanceZ: eBase.z,
-        laneX: ADVANCE_LANES[Math.floor(seed * ADVANCE_LANES.length) % ADVANCE_LANES.length],
-        targetId: null,
         target: null,
         retargetTimer: seed * 0.8,
         lastAttackerId: null,
         lastAttackedAt: -99,
         smoothedTargetVel: new Vec3(),
         lastTargetPos: new Vec3().copy(bot.position),
-        alertTimer: 0,
         losLockTimer: 0,
         losScanTimer: seed * 0.1,
         losClearCached: true,
@@ -313,7 +295,6 @@ export class BotAIManager {
     }
     if (count === 0) {
       brain.target = null;
-      brain.targetId = null;
       return;
     }
 
@@ -386,7 +367,6 @@ export class BotAIManager {
 
     if (chosen !== brain.target) {
       brain.target = chosen;
-      brain.targetId = chosen ? chosen.id : null;
       if (chosen) {
         brain.smoothedTargetVel.copy(chosen.velocity);
         brain.lastTargetPos.copy(chosen.position);
@@ -425,10 +405,18 @@ export class BotAIManager {
       this._danger[k] = 0;
     }
 
-    // 1. Obstacles from World
-    const obstacles = world.getObstacles();
+    // 1. Obstacles from World (spatial-hash circle query when supported)
     const obsLookahead = 19.5;
-    for (let i = 0; i < obstacles.length; i++) {
+    let obstacles: readonly ObstacleCollider[];
+    let obsCount: number;
+    if (world.queryObstaclesCircle) {
+      obsCount = world.queryObstaclesCircle(ex, ez, obsLookahead + myR + 12, this._nearObstacles);
+      obstacles = this._nearObstacles;
+    } else {
+      obstacles = world.getObstacles();
+      obsCount = obstacles.length;
+    }
+    for (let i = 0; i < obsCount; i++) {
       const obs = obstacles[i];
       if (obs.destroyed) continue;
 
@@ -607,13 +595,11 @@ export class BotAIManager {
       // Detect respawn
       if ((!brain.wasAlive && bot.alive) || bot.hitCounter < brain.lastHits) {
         brain.state = 'advance';
-        brain.alertTimer = 0;
         brain.losLockTimer = 0;
         brain.stuckAccum = 0;
         brain.unstuckTimer = 0;
         brain.smoothedMoveYaw = bot.hullYaw;
         brain.target = null;
-        brain.targetId = null;
         this._pickAdvanceWaypoint(brain, bot, world);
       }
 
@@ -622,7 +608,6 @@ export class BotAIManager {
         brain.lastHits = bot.hitCounter;
         brain.state = 'advance';
         brain.target = null;
-        brain.targetId = null;
         brain.flareReactTimer = 0;
         intent.throttle = 0;
         intent.steer = 0;
@@ -651,10 +636,6 @@ export class BotAIManager {
         brain.flareReactTimer = 0;
       }
 
-      // Detect incoming fire via damage events
-      if (bot.hitCounter > brain.lastHits) {
-        brain.alertTimer = 16.0;
-      }
       brain.lastHits = bot.hitCounter;
       brain.wasAlive = true;
 
@@ -669,7 +650,6 @@ export class BotAIManager {
           tdx * tdx + tdz * tdz > TARGET_DROP_RANGE * TARGET_DROP_RANGE
         ) {
           brain.target = null;
-          brain.targetId = null;
           target = null;
         }
       }
@@ -703,8 +683,6 @@ export class BotAIManager {
         distToTarget = Math.sqrt(tdx * tdx + tdz * tdz);
         yawToTarget = Math.atan2(tdx, tdz);
       }
-
-      brain.alertTimer = Math.max(0, brain.alertTimer - safeDt);
 
       // State Machine Transitions
       if (!engaging) {

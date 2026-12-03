@@ -538,21 +538,6 @@
   color: var(--fcs-text);
 }
 
-.fcs-hp-segments {
-  display: grid;
-  grid-template-columns: repeat(16, 1fr);
-  gap: 2px;
-  height: 8px;
-  padding: 1px;
-  background: var(--fcs-surface-solid);
-  border: 1px solid var(--fcs-hairline-strong);
-}
-
-.fcs-hp-seg {
-  background: rgba(234, 230, 220, 0.08);
-  transition: background-color 90ms linear, opacity 90ms linear;
-}
-
 /* Speedometer + Gear + Throttle Strip */
 .fcs-drive-row {
   display: flex;
@@ -1316,24 +1301,6 @@
 
 .fcs-um-dist {
   color: var(--fcs-text-2);
-}
-
-.fcs-um-bar {
-  display: none;
-  width: 38px;
-  height: 3px;
-  background: var(--fcs-surface-solid);
-  border: 1px solid var(--fcs-hairline-strong);
-}
-
-.fcs-unit-marker.is-enemy .fcs-um-bar {
-  display: block;
-}
-
-.fcs-um-bar-fill {
-  width: 100%;
-  height: 100%;
-  background: var(--fcs-team-red);
 }
 
 .fcs-um-diamond {

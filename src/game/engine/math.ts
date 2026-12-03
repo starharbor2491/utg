@@ -8,9 +8,6 @@ export const RAD2DEG = 180 / Math.PI;
 
 export const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
 export const lerp = (a: number, b: number, t: number): number => a + (b - a) * t;
-export const inverseLerp = (a: number, b: number, v: number): number => (a !== b ? (v - a) / (b - a) : 0);
-export const mapLinear = (x: number, a1: number, a2: number, b1: number, b2: number): number =>
-  b1 + ((x - a1) * (b2 - b1)) / (a2 - a1);
 /** Same argument order as THREE.MathUtils.smoothstep(x, min, max). */
 export const smoothstep = (x: number, min: number, max: number): number => {
   if (x <= min) return 0;
@@ -21,16 +18,7 @@ export const smoothstep = (x: number, min: number, max: number): number => {
 export const euclideanModulo = (n: number, m: number): number => ((n % m) + m) % m;
 export const degToRad = (deg: number): number => deg * DEG2RAD;
 export const radToDeg = (rad: number): number => rad * RAD2DEG;
-export const randFloat = (lo: number, hi: number): number => lo + Math.random() * (hi - lo);
-export const randFloatSpread = (range: number): number => range * (0.5 - Math.random());
-export const randInt = (lo: number, hi: number): number => lo + Math.floor(Math.random() * (hi - lo + 1));
 export const damp = (x: number, y: number, lambda: number, dt: number): number => lerp(x, y, 1 - Math.exp(-lambda * dt));
-/** Wraps an angle in radians to [-PI, PI). */
-export function wrapAngle(a: number): number {
-  let r = (a + Math.PI) % (Math.PI * 2);
-  if (r < 0) r += Math.PI * 2;
-  return r - Math.PI;
-}
 
 // ---------------------------------------------------------------------------
 // Vec3 helpers with Three.js semantics. All are safe when out aliases an input.
@@ -91,36 +79,9 @@ export function negate(v: Vec3): Vec3 {
   return v.set(-v.x, -v.y, -v.z);
 }
 
-export function angleTo(a: Vec3, b: Vec3): number {
-  const denominator = Math.sqrt(a.lengthSq() * b.lengthSq());
-  if (denominator === 0) return Math.PI / 2;
-  return Math.acos(clamp(a.dot(b) / denominator, -1, 1));
-}
-
 const _axisQuat = new Quat();
 export function applyAxisAngle(v: Vec3, axis: Vec3, rad: number, out: Vec3 = v): Vec3 {
   return applyQuat(v, quatFromAxisAngle(_axisQuat, axis, rad), out);
-}
-
-/** Three's v.projectOnPlane(n) for a unit normal. */
-export function projectOnPlane(v: Vec3, n: Vec3, out: Vec3 = v): Vec3 {
-  const d = v.dot(n);
-  return out.set(v.x - n.x * d, v.y - n.y * d, v.z - n.z * d);
-}
-
-export function clampLength(v: Vec3, min: number, max: number): Vec3 {
-  const len = v.length() || 1;
-  return v.mulScalar(clamp(len, min, max) / len);
-}
-
-export function setLength(v: Vec3, length: number): Vec3 {
-  const len = v.length();
-  return len > 0 ? v.mulScalar(length / len) : v;
-}
-
-/** Copies a world position from a node (Three's getWorldPosition). */
-export function worldPosition(node: GraphNode, out: Vec3): Vec3 {
-  return out.copy(node.getPosition());
 }
 
 /** Three's worldToLocal: converts a world point into node-local space in place. */
@@ -128,10 +89,6 @@ const _invWorld = new Mat4();
 export function worldToLocal(node: GraphNode, point: Vec3): Vec3 {
   _invWorld.copy(node.getWorldTransform()).invert();
   return applyMat4(point, _invWorld);
-}
-
-export function localToWorld(node: GraphNode, point: Vec3): Vec3 {
-  return applyMat4(point, node.getWorldTransform());
 }
 
 // ---------------------------------------------------------------------------
@@ -191,26 +148,6 @@ export function quatFromBasis(out: Quat, x: Vec3, y: Vec3, z: Vec3): Quat {
 }
 
 const _lx = new Vec3(), _ly = new Vec3(), _lz = new Vec3();
-/**
- * Three's Object3D.lookAt for non-camera objects: local +Z points from eye toward target.
- * PlayCanvas Entity.lookAt aims local -Z instead (camera convention).
- */
-export function quatLookAtPlusZ(out: Quat, eye: Vec3, target: Vec3, up: Vec3 = Vec3.UP): Quat {
-  _lz.sub2(target, eye);
-  if (_lz.lengthSq() === 0) _lz.z = 1;
-  _lz.normalize();
-  _lx.cross(up, _lz);
-  if (_lx.lengthSq() === 0) {
-    if (Math.abs(up.z) === 1) _lz.x += 0.0001;
-    else _lz.z += 0.0001;
-    _lz.normalize();
-    _lx.cross(up, _lz);
-  }
-  _lx.normalize();
-  _ly.cross(_lz, _lx);
-  return quatFromBasis(out, _lx, _ly, _lz);
-}
-
 /** Camera convention: local -Z points from eye toward target (Three camera.lookAt / Matrix4.lookAt). */
 export function quatLookAtMinusZ(out: Quat, eye: Vec3, target: Vec3, up: Vec3 = Vec3.UP): Quat {
   _lz.sub2(eye, target);
@@ -382,8 +319,4 @@ export function srgb(hex: string | number): Color {
 /** Linear colour for vertex colours and setParameter uniforms (Three's new Color(hex) values). */
 export function linearColor(hex: string | number): Color {
   return srgb(hex).linear();
-}
-
-export function toVec3(c: Color, out: Vec3 = new Vec3()): Vec3 {
-  return out.set(c.r, c.g, c.b);
 }

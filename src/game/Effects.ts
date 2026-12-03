@@ -141,9 +141,9 @@ export class EffectsManager {
   private readonly _pos = new Vec3();
   private readonly _scale = new Vec3(1, 1, 1);
   private readonly _quat = new Quat();
+  private readonly _quat2 = new Quat();
   private readonly _v1 = new Vec3();
   private readonly _v2 = new Vec3();
-  private readonly _v3 = new Vec3();
   private readonly _camRight = new Vec3();
   private readonly _camUp = new Vec3();
   private readonly _camBack = new Vec3();
@@ -220,7 +220,6 @@ export class EffectsManager {
           vec2 fc = vFireUv - 0.5;
           float fn = fireNoise(vFireUv * 7.0 + vec2(vFireSeed, -uTime * 2.4)) * 0.65 + fireNoise(vFireUv * 15.0 - uTime) * 0.35;
           float fd = length(fc) * 2.0;
-          float fmask = pow(1.0 - smoothstep(0.22, 0.62, fd + (fn - 0.5) * 0.9), 1.6);
           dEmission *= (0.4 + 1.4 * fn) * (0.75 + 0.9 * (1.0 - smoothstep(0.0, 0.5, fd)));
           #endif`,
         opacity: '#ifdef INSTANCING\ndAlpha *= vInstOpacity * pow(1.0 - smoothstep(0.22, 0.62, length(vFireUv - 0.5) * 2.0 + (fireNoise(vFireUv * 7.0 + vec2(vFireSeed, -uTime * 2.4)) - 0.5) * 0.9), 1.6);\n#endif',
@@ -267,14 +266,15 @@ export class EffectsManager {
 
   private pushShake(x: number, y: number, z: number, strength: number): void {
     const idx = this.shakeCount < SHAKE_QUEUE_SIZE ? this.shakeCount++ : SHAKE_QUEUE_SIZE - 1;
-    Object.assign(this.shakeQueue[idx], { x, y, z, strength });
+    const s = this.shakeQueue[idx];
+    s.x = x; s.y = y; s.z = z; s.strength = strength;
   }
 
   private scorch(pos: Vec3, normal: Vec3, radius: number, opacity: number): void {
     const idx = this.scorchCursor;
     this.scorchCursor = (this.scorchCursor + 1) % SCORCH_CAPACITY;
     quatFromUnitVectors(this._quat, this._up, this._v1.copy(normal).normalize());
-    this._quat.mul(quatFromAxisAngle(new Quat(), this._v1, Math.random() * Math.PI * 2));
+    this._quat.mul(quatFromAxisAngle(this._quat2, this._v1, Math.random() * Math.PI * 2));
     this._pos.copy(pos).addScaled(this._v1, 0.04);
     this._scale.set(radius, 1, radius);
     this.scorchMesh.setMatrixAt(idx, composeMat(this._mat, this._pos, this._quat, this._scale));
@@ -286,17 +286,19 @@ export class EffectsManager {
   public spawnMuzzleFlash(pos: Vec3, dir: Vec3, scale = 1): void {
     const d = this._v1.copy(dir).normalize();
     const f = this.flash();
-    Object.assign(f, { age: 0, maxAge: 0.075, px: pos.x + d.x * 0.35 * scale, py: pos.y + d.y * 0.35 * scale,
-      pz: pos.z + d.z * 0.35 * scale, vx: d.x * 4, vy: d.y * 4, vz: d.z * 4,
-      startScaleX: 2.6 * scale, startScaleY: 2.6 * scale, endScaleX: 4.2 * scale, endScaleY: 4.2 * scale,
-      rot: Math.random() * 6.28, rotSpeed: 0, r: 9, g: 5.5, b: 1.6 });
+    f.age = 0; f.maxAge = 0.075;
+    f.px = pos.x + d.x * 0.35 * scale; f.py = pos.y + d.y * 0.35 * scale; f.pz = pos.z + d.z * 0.35 * scale;
+    f.vx = d.x * 4; f.vy = d.y * 4; f.vz = d.z * 4;
+    f.startScaleX = 2.6 * scale; f.startScaleY = 2.6 * scale; f.endScaleX = 4.2 * scale; f.endScaleY = 4.2 * scale;
+    f.rot = Math.random() * 6.28; f.rotSpeed = 0; f.r = 9; f.g = 5.5; f.b = 1.6;
     for (let i = 0; i < 8; i++) {
       const p = this.smoke(), a = Math.random() * Math.PI * 2, speed = rand(2, 6) * scale;
-      Object.assign(p, { age: 0, maxAge: rand(0.45, 0.9), px: pos.x, py: pos.y, pz: pos.z,
-        vx: Math.cos(a) * speed + d.x * 4, vy: rand(0.4, 2.2), vz: Math.sin(a) * speed + d.z * 4,
-        drag: 2.5, buoyancy: 0.8, startScale: 0.3 * scale, endScale: 1.8 * scale,
-        rot: a, rotSpeed: rand(-2, 2), r0: 0.75, g0: 0.67, b0: 0.51, rMid: 0.35, gMid: 0.32, bMid: 0.28,
-        midFrac: 0.3, r1: 0.2, g1: 0.2, b1: 0.19, peakAlpha: 0.36, fadeInFrac: 0.08 });
+      p.age = 0; p.maxAge = rand(0.45, 0.9); p.px = pos.x; p.py = pos.y; p.pz = pos.z;
+      p.vx = Math.cos(a) * speed + d.x * 4; p.vy = rand(0.4, 2.2); p.vz = Math.sin(a) * speed + d.z * 4;
+      p.drag = 2.5; p.buoyancy = 0.8; p.startScale = 0.3 * scale; p.endScale = 1.8 * scale;
+      p.rot = a; p.rotSpeed = rand(-2, 2);
+      p.r0 = 0.75; p.g0 = 0.67; p.b0 = 0.51; p.rMid = 0.35; p.gMid = 0.32; p.bMid = 0.28;
+      p.midFrac = 0.3; p.r1 = 0.2; p.g1 = 0.2; p.b1 = 0.19; p.peakAlpha = 0.36; p.fadeInFrac = 0.08;
     }
     this.spawnLight(pos.x, pos.y + 0.4, pos.z, 0xffb45c, 22 * scale, 24 * scale, 0.12);
     this.pushShake(pos.x, pos.y, pos.z, 0.18 * scale);
@@ -304,9 +306,10 @@ export class EffectsManager {
 
   public spawnMGFlash(pos: Vec3, dir: Vec3): void {
     const f = this.flash();
-    Object.assign(f, { age: 0, maxAge: 0.045, px: pos.x, py: pos.y, pz: pos.z,
-      vx: dir.x, vy: dir.y, vz: dir.z, startScaleX: 0.7, startScaleY: 0.7, endScaleX: 1.3, endScaleY: 1.3,
-      rot: Math.random() * 6.28, rotSpeed: 0, r: 7, g: 4.5, b: 1.4 });
+    f.age = 0; f.maxAge = 0.045; f.px = pos.x; f.py = pos.y; f.pz = pos.z;
+    f.vx = dir.x; f.vy = dir.y; f.vz = dir.z;
+    f.startScaleX = 0.7; f.startScaleY = 0.7; f.endScaleX = 1.3; f.endScaleY = 1.3;
+    f.rot = Math.random() * 6.28; f.rotSpeed = 0; f.r = 7; f.g = 4.5; f.b = 1.4;
   }
 
   public explosionsSpawned = 0;
@@ -318,44 +321,49 @@ export class EffectsManager {
     if (kill && this.groundProbe) groundY = Math.min(groundY, this.groundProbe(pos.x, pos.z));
     for (let j = 0; j < 2; j++) {
       const f = this.flash();
-      Object.assign(f, { age: 0, maxAge: j ? 0.32 : kill ? 0.18 : 0.14,
-        px: pos.x + n.x * 0.35, py: pos.y + n.y * 0.35 + (j ? 0.8 * s : 0.25), pz: pos.z + n.z * 0.35,
-        vx: 0, vy: j ? 3 : 1.5, vz: 0, startScaleX: (j ? 2.2 : 3.8) * s, startScaleY: (j ? 2.2 : 3.8) * s,
-        endScaleX: (j ? 6 : 9.2) * s, endScaleY: (j ? 6 : 9.2) * s, rot: Math.random() * 6.28,
-        rotSpeed: j ? 0.6 : 0, r: kill ? 4.4 : 9, g: kill ? 2.5 : 5.6, b: kill ? 0.85 : 2 });
+      f.age = 0; f.maxAge = j ? 0.32 : kill ? 0.18 : 0.14;
+      f.px = pos.x + n.x * 0.35; f.py = pos.y + n.y * 0.35 + (j ? 0.8 * s : 0.25); f.pz = pos.z + n.z * 0.35;
+      f.vx = 0; f.vy = j ? 3 : 1.5; f.vz = 0;
+      f.startScaleX = (j ? 2.2 : 3.8) * s; f.startScaleY = (j ? 2.2 : 3.8) * s;
+      f.endScaleX = (j ? 6 : 9.2) * s; f.endScaleY = (j ? 6 : 9.2) * s;
+      f.rot = Math.random() * 6.28; f.rotSpeed = j ? 0.6 : 0;
+      f.r = kill ? 4.4 : 9; f.g = kill ? 2.5 : 5.6; f.b = kill ? 0.85 : 2;
     }
     const fireballs = kill ? 20 : 12;
     for (let i = 0; i < fireballs; i++) {
       const p = this.smoke(), core = i < fireballs * 0.55, a = Math.random() * Math.PI * 2, r = rand(0.1, 1.3) * s;
-      Object.assign(p, { age: 0, maxAge: core ? rand(1.4, 2.4) : rand(2.2, 3.8),
-        px: pos.x + Math.cos(a) * r, py: pos.y + rand(0.15, 1.1) * s, pz: pos.z + Math.sin(a) * r,
-        vx: Math.cos(a) * rand(2.5, 9.5) * s + n.x * 3, vy: rand(4, 11.5) * s + n.y * 3.5,
-        vz: Math.sin(a) * rand(2.5, 9.5) * s + n.z * 3, drag: 2.3, buoyancy: rand(2.2, 4),
-        startScale: rand(1.3, 2.3) * s, endScale: rand(4.8, 8.2) * s, rot: a, rotSpeed: rand(-1.3, 1.3),
-        r0: core ? kill ? 4.4 : 6.5 : ground ? 0.52 : 1.8, g0: core ? kill ? 2.5 : 3.4 : ground ? 0.42 : 0.75,
-        b0: core ? kill ? 0.62 : 0.85 : ground ? 0.30 : 0.22,
-        rMid: core ? 2.8 : ground ? 0.28 : 0.14, gMid: core ? 0.72 : ground ? 0.24 : 0.13,
-        bMid: core ? 0.10 : ground ? 0.19 : 0.12, midFrac: core ? 0.20 : 0.22,
-        r1: ground ? 0.22 : 0.085, g1: ground ? 0.19 : 0.08, b1: ground ? 0.16 : 0.078,
-        peakAlpha: core ? 0.86 : 0.72, fadeInFrac: 0.05 });
+      p.age = 0; p.maxAge = core ? rand(1.4, 2.4) : rand(2.2, 3.8);
+      p.px = pos.x + Math.cos(a) * r; p.py = pos.y + rand(0.15, 1.1) * s; p.pz = pos.z + Math.sin(a) * r;
+      p.vx = Math.cos(a) * rand(2.5, 9.5) * s + n.x * 3; p.vy = rand(4, 11.5) * s + n.y * 3.5;
+      p.vz = Math.sin(a) * rand(2.5, 9.5) * s + n.z * 3; p.drag = 2.3; p.buoyancy = rand(2.2, 4);
+      p.startScale = rand(1.3, 2.3) * s; p.endScale = rand(4.8, 8.2) * s; p.rot = a; p.rotSpeed = rand(-1.3, 1.3);
+      p.r0 = core ? (kill ? 4.4 : 6.5) : ground ? 0.52 : 1.8;
+      p.g0 = core ? (kill ? 2.5 : 3.4) : ground ? 0.42 : 0.75;
+      p.b0 = core ? (kill ? 0.62 : 0.85) : ground ? 0.30 : 0.22;
+      p.rMid = core ? 2.8 : ground ? 0.28 : 0.14; p.gMid = core ? 0.72 : ground ? 0.24 : 0.13;
+      p.bMid = core ? 0.10 : ground ? 0.19 : 0.12; p.midFrac = core ? 0.20 : 0.22;
+      p.r1 = ground ? 0.22 : 0.085; p.g1 = ground ? 0.19 : 0.08; p.b1 = ground ? 0.16 : 0.078;
+      p.peakAlpha = core ? 0.86 : 0.72; p.fadeInFrac = 0.05;
     }
     const sparkCount = kill ? 44 : 26;
     for (let i = 0; i < sparkCount; i++) {
       const p = this.spark(), a = Math.random() * Math.PI * 2, elev = rand(0.18, 1.32), speed = rand(14, kill ? 38 : 29) * Math.sqrt(scale);
-      Object.assign(p, { age: 0, maxAge: rand(0.35, kill ? 1.35 : 0.88), px: pos.x, py: pos.y + 0.25, pz: pos.z,
-        vx: Math.cos(a) * Math.cos(elev) * speed + n.x * 5, vy: Math.sin(elev) * speed + n.y * 5,
-        vz: Math.sin(a) * Math.cos(elev) * speed + n.z * 5, drag: 0.85, gravity: 12.5,
-        width: kill ? rand(0.045, 0.085) : rand(0.08, 0.16), baseLen: kill ? rand(0.13, 0.28) : rand(0.28, 0.55),
-        stretch: kill ? 0.02 : 0.048, floorY: ground ? pos.y + 0.05 : -999,
-        r0: kill ? 5.2 : 8, g0: kill ? 3 : 5, b0: kill ? 0.9 : 1.6, r1: kill ? 2.4 : 3.8, g1: kill ? 0.5 : 0.75, b1: 0.08 });
+      p.age = 0; p.maxAge = rand(0.35, kill ? 1.35 : 0.88); p.px = pos.x; p.py = pos.y + 0.25; p.pz = pos.z;
+      p.vx = Math.cos(a) * Math.cos(elev) * speed + n.x * 5; p.vy = Math.sin(elev) * speed + n.y * 5;
+      p.vz = Math.sin(a) * Math.cos(elev) * speed + n.z * 5; p.drag = 0.85; p.gravity = 12.5;
+      p.width = kill ? rand(0.045, 0.085) : rand(0.08, 0.16);
+      p.baseLen = kill ? rand(0.13, 0.28) : rand(0.28, 0.55);
+      p.stretch = kill ? 0.02 : 0.048; p.floorY = ground ? pos.y + 0.05 : -999;
+      p.r0 = kill ? 5.2 : 8; p.g0 = kill ? 3 : 5; p.b0 = kill ? 0.9 : 1.6;
+      p.r1 = kill ? 2.4 : 3.8; p.g1 = kill ? 0.5 : 0.75; p.b1 = 0.08;
     }
     quatFromUnitVectors(this._quat, this._up, n);
     const r = this.ring();
-    Object.assign(r, { age: 0, maxAge: kill ? 0.52 : 0.38, px: pos.x + n.x * 0.09,
-      py: (kill ? groundY : pos.y) + n.y * 0.09 + 0.05, pz: pos.z + n.z * 0.09,
-      qx: kill ? 0 : this._quat.x, qy: kill ? 0 : this._quat.y, qz: kill ? 0 : this._quat.z, qw: kill ? 1 : this._quat.w,
-      startRadius: 0.9 * s, endRadius: (kill ? 15.5 : 9.8) * scale,
-      r: kill ? 3.2 : 1.8, g: kill ? 1.6 : 1.35, b: kill ? 0.6 : 0.95, peakAlpha: 0.68 });
+    r.age = 0; r.maxAge = kill ? 0.52 : 0.38;
+    r.px = pos.x + n.x * 0.09; r.py = (kill ? groundY : pos.y) + n.y * 0.09 + 0.05; r.pz = pos.z + n.z * 0.09;
+    r.qx = kill ? 0 : this._quat.x; r.qy = kill ? 0 : this._quat.y; r.qz = kill ? 0 : this._quat.z; r.qw = kill ? 1 : this._quat.w;
+    r.startRadius = 0.9 * s; r.endRadius = (kill ? 15.5 : 9.8) * scale;
+    r.r = kill ? 3.2 : 1.8; r.g = kill ? 1.6 : 1.35; r.b = kill ? 0.6 : 0.95; r.peakAlpha = 0.68;
     if (ground || kill || n.y > 0.55) {
       this._v2.set(pos.x, kill ? groundY + 0.03 : pos.y, pos.z);
       this.scorch(kill ? this._v2 : pos, kill ? this._up : n, (kill ? 4.6 : 3.1) * scale, kill ? 0.92 : 0.82);
@@ -365,7 +373,7 @@ export class EffectsManager {
     if (kill) {
       const site = this.cookoffSites[this.cookoffCursor];
       this.cookoffCursor = (this.cookoffCursor + 1) % COOKOFF_POOL_SIZE;
-      Object.assign(site, { active: true, x: pos.x, y: pos.y + 0.8, z: pos.z, age: 0, duration: 2.8, emitAccum: 0 });
+      site.active = true; site.x = pos.x; site.y = pos.y + 0.8; site.z = pos.z; site.age = 0; site.duration = 2.8; site.emitAccum = 0;
     }
     this.pushShake(pos.x, pos.y, pos.z, (kill ? 0.95 : kind === 'he_armor' ? 0.55 : 0.48) * scale);
   }
@@ -374,34 +382,38 @@ export class EffectsManager {
     const n = this._v1.copy(normal).lengthSq() > 0.001 ? this._v1.normalize() : this._v1.set(0, 1, 0);
     if (isArmor) {
       const f = this.flash();
-      Object.assign(f, { age: 0, maxAge: 0.055, px: pos.x, py: pos.y, pz: pos.z, vx: 0, vy: 0, vz: 0,
-        startScaleX: 0.55, startScaleY: 0.55, endScaleX: 1.15, endScaleY: 1.15, rot: 0, rotSpeed: 0, r: 7.5, g: 4.6, b: 1.5 });
+      f.age = 0; f.maxAge = 0.055; f.px = pos.x; f.py = pos.y; f.pz = pos.z; f.vx = 0; f.vy = 0; f.vz = 0;
+      f.startScaleX = 0.55; f.startScaleY = 0.55; f.endScaleX = 1.15; f.endScaleY = 1.15;
+      f.rot = 0; f.rotSpeed = 0; f.r = 7.5; f.g = 4.6; f.b = 1.5;
     }
     for (let i = 0; i < (isArmor ? 9 : 3); i++) {
       const p = this.spark(), speed = rand(8, 21);
-      Object.assign(p, { age: 0, maxAge: rand(0.16, 0.42), px: pos.x, py: pos.y, pz: pos.z,
-        vx: n.x * speed + rand(-7, 7), vy: n.y * speed + rand(1, 8), vz: n.z * speed + rand(-7, 7),
-        drag: 1.4, gravity: 13.5, width: 0.055, baseLen: 0.16, stretch: 0.038, floorY: isArmor ? -999 : pos.y + 0.02,
-        r0: 8, g0: 5.2, b0: 1.9, r1: 4.2, g1: 1.1, b1: 0.15 });
+      p.age = 0; p.maxAge = rand(0.16, 0.42); p.px = pos.x; p.py = pos.y; p.pz = pos.z;
+      p.vx = n.x * speed + rand(-7, 7); p.vy = n.y * speed + rand(1, 8); p.vz = n.z * speed + rand(-7, 7);
+      p.drag = 1.4; p.gravity = 13.5; p.width = 0.055; p.baseLen = 0.16; p.stretch = 0.038;
+      p.floorY = isArmor ? -999 : pos.y + 0.02;
+      p.r0 = 8; p.g0 = 5.2; p.b0 = 1.9; p.r1 = 4.2; p.g1 = 1.1; p.b1 = 0.15;
     }
     const p = this.smoke();
-    Object.assign(p, { age: 0, maxAge: rand(0.35, 0.58), px: pos.x, py: pos.y, pz: pos.z,
-      vx: n.x * 2.4, vy: n.y * 2.4 + 0.9, vz: n.z * 2.4, drag: 3.2, buoyancy: isArmor ? 1 : -2.2,
-      startScale: 0.3, endScale: 1.4, rot: Math.random() * 6.28, rotSpeed: rand(-1.5, 1.5),
-      r0: 0.65, g0: 0.60, b0: 0.50, rMid: 0.45, gMid: 0.40, bMid: 0.32, midFrac: 0.35,
-      r1: 0.35, g1: 0.31, b1: 0.25, peakAlpha: 0.36, fadeInFrac: 0.08 });
+    p.age = 0; p.maxAge = rand(0.35, 0.58); p.px = pos.x; p.py = pos.y; p.pz = pos.z;
+    p.vx = n.x * 2.4; p.vy = n.y * 2.4 + 0.9; p.vz = n.z * 2.4; p.drag = 3.2; p.buoyancy = isArmor ? 1 : -2.2;
+    p.startScale = 0.3; p.endScale = 1.4; p.rot = Math.random() * 6.28; p.rotSpeed = rand(-1.5, 1.5);
+    p.r0 = 0.65; p.g0 = 0.60; p.b0 = 0.50; p.rMid = 0.45; p.gMid = 0.40; p.bMid = 0.32; p.midFrac = 0.35;
+    p.r1 = 0.35; p.g1 = 0.31; p.b1 = 0.25; p.peakAlpha = 0.36; p.fadeInFrac = 0.08;
   }
 
   public spawnTrackDust(pos: Vec3, intensity01: number): void {
     const k = Math.max(0, Math.min(1, intensity01));
     if (k < 0.04) return;
     const p = this.smoke();
-    Object.assign(p, { age: 0, maxAge: rand(0.65, 1.25) * (0.7 + 0.5 * k), px: pos.x + rand(-0.28, 0.28), py: pos.y + 0.22,
-      pz: pos.z + rand(-0.28, 0.28), vx: rand(-0.9, 0.9), vy: rand(0.6, 1.65) * (0.5 + 0.7 * k), vz: rand(-0.9, 0.9),
-      drag: 2.2, buoyancy: 0.35, startScale: rand(0.45, 0.78) * (0.65 + 0.55 * k),
-      endScale: rand(1.8, 3.1) * (0.65 + 0.6 * k), rot: Math.random() * 6.28, rotSpeed: rand(-1.1, 1.1),
-      r0: 0.54, g0: 0.46, b0: 0.34, rMid: 0.48, gMid: 0.41, bMid: 0.31, midFrac: 0.45,
-      r1: 0.43, g1: 0.38, b1: 0.29, peakAlpha: 0.28 * k, fadeInFrac: 0.14 });
+    p.age = 0; p.maxAge = rand(0.65, 1.25) * (0.7 + 0.5 * k);
+    p.px = pos.x + rand(-0.28, 0.28); p.py = pos.y + 0.22; p.pz = pos.z + rand(-0.28, 0.28);
+    p.vx = rand(-0.9, 0.9); p.vy = rand(0.6, 1.65) * (0.5 + 0.7 * k); p.vz = rand(-0.9, 0.9);
+    p.drag = 2.2; p.buoyancy = 0.35;
+    p.startScale = rand(0.45, 0.78) * (0.65 + 0.55 * k); p.endScale = rand(1.8, 3.1) * (0.65 + 0.6 * k);
+    p.rot = Math.random() * 6.28; p.rotSpeed = rand(-1.1, 1.1);
+    p.r0 = 0.54; p.g0 = 0.46; p.b0 = 0.34; p.rMid = 0.48; p.gMid = 0.41; p.bMid = 0.31; p.midFrac = 0.45;
+    p.r1 = 0.43; p.g1 = 0.38; p.b1 = 0.29; p.peakAlpha = 0.28 * k; p.fadeInFrac = 0.14;
   }
 
   public spawnWaterWake(pos: Vec3, intensity01: number, sprayX: number, sprayZ: number, bow: boolean): void {
@@ -409,21 +421,26 @@ export class EffectsManager {
     if (k < 0.05) return;
     for (let i = 0; i < (bow ? 5 : 2); i++) {
       const p = this.smoke();
-      Object.assign(p, { age: 0, maxAge: rand(0.36, 0.65), px: pos.x + rand(-0.42, 0.42), py: pos.y, pz: pos.z + rand(-0.42, 0.42),
-        vx: sprayX + rand(-1.5, 1.5), vy: rand(bow ? 2.7 : 1.1, bow ? 6.8 : 2.7) * (0.5 + 0.8 * k), vz: sprayZ + rand(-1.5, 1.5), drag: 2.0, buoyancy: -8,
-        startScale: rand(0.26, 0.52), endScale: rand(0.9, bow ? 1.9 : 1.4), rot: Math.random() * 6.28, rotSpeed: rand(-1.6, 1.6),
-        r0: 1.52, g0: 1.74, b0: 1.82, rMid: 0.82, gMid: 1.10, bMid: 1.20, midFrac: 0.4,
-        r1: 0.59, g1: 0.76, b1: 0.83, peakAlpha: (bow ? 1.0 : 0.55) * k, fadeInFrac: 0.07 });
+      p.age = 0; p.maxAge = rand(0.36, 0.65);
+      p.px = pos.x + rand(-0.42, 0.42); p.py = pos.y; p.pz = pos.z + rand(-0.42, 0.42);
+      p.vx = sprayX + rand(-1.5, 1.5); p.vy = rand(bow ? 2.7 : 1.1, bow ? 6.8 : 2.7) * (0.5 + 0.8 * k);
+      p.vz = sprayZ + rand(-1.5, 1.5); p.drag = 2.0; p.buoyancy = -8;
+      p.startScale = rand(0.26, 0.52); p.endScale = rand(0.9, bow ? 1.9 : 1.4);
+      p.rot = Math.random() * 6.28; p.rotSpeed = rand(-1.6, 1.6);
+      p.r0 = 1.52; p.g0 = 1.74; p.b0 = 1.82; p.rMid = 0.82; p.gMid = 1.10; p.bMid = 1.20; p.midFrac = 0.4;
+      p.r1 = 0.59; p.g1 = 0.76; p.b1 = 0.83; p.peakAlpha = (bow ? 1.0 : 0.55) * k; p.fadeInFrac = 0.07;
     }
     if (!bow) return;
     // Use the existing streak batch for droplets that arc out of the white spray.
     for (let i = 0; i < 3 + Math.round(4 * k); i++) {
       const drop = this.spark();
       const spread = rand(0.55, 1.55);
-      Object.assign(drop, { age: 0, maxAge: rand(0.25, 0.51), px: pos.x + rand(-0.22, 0.22), py: pos.y + 0.10, pz: pos.z + rand(-0.22, 0.22),
-        vx: sprayX * spread + rand(-2.4, 2.4), vy: rand(2.4, 7.8) * (0.42 + 0.74 * k), vz: sprayZ * spread + rand(-2.4, 2.4),
-        drag: 1.6, gravity: 16, width: rand(0.08, 0.15), baseLen: 0.12, stretch: 0.021, floorY: -999,
-        r0: 1.25 * k, g0: 1.7 * k, b0: 1.9 * k, r1: 0.36 * k, g1: 0.65 * k, b1: 0.74 * k });
+      drop.age = 0; drop.maxAge = rand(0.25, 0.51);
+      drop.px = pos.x + rand(-0.22, 0.22); drop.py = pos.y + 0.10; drop.pz = pos.z + rand(-0.22, 0.22);
+      drop.vx = sprayX * spread + rand(-2.4, 2.4); drop.vy = rand(2.4, 7.8) * (0.42 + 0.74 * k);
+      drop.vz = sprayZ * spread + rand(-2.4, 2.4); drop.drag = 1.6; drop.gravity = 16;
+      drop.width = rand(0.08, 0.15); drop.baseLen = 0.12; drop.stretch = 0.021; drop.floorY = -999;
+      drop.r0 = 1.25 * k; drop.g0 = 1.7 * k; drop.b0 = 1.9 * k; drop.r1 = 0.36 * k; drop.g1 = 0.65 * k; drop.b1 = 0.74 * k;
     }
   }
 
@@ -431,53 +448,58 @@ export class EffectsManager {
     const s = Math.max(0.4, scale);
     for (let i = 0; i < Math.round(9 * s) + 4; i++) {
       const p = this.smoke(), a = Math.random() * Math.PI * 2;
-      Object.assign(p, { age: 0, maxAge: rand(0.5, 0.95), px: pos.x + rand(-0.5, 0.5) * s, py: pos.y + rand(0, 0.4), pz: pos.z + rand(-0.5, 0.5) * s,
-        vx: Math.cos(a) * rand(0.8, 4.2) * s, vy: rand(3.5, 8.5) * s, vz: Math.sin(a) * rand(0.8, 4.2) * s,
-        drag: 1.9, buoyancy: 2.2, startScale: rand(0.45, 0.85) * s, endScale: rand(1.5, 2.7) * s,
-        rot: a, rotSpeed: rand(-1.4, 1.4), r0: 0.80, g0: 0.88, b0: 0.92, rMid: 0.60, gMid: 0.72, bMid: 0.78,
-        midFrac: 0.4, r1: 0.4, g1: 0.52, b1: 0.58, peakAlpha: 0.55, fadeInFrac: 0.08 });
+      p.age = 0; p.maxAge = rand(0.5, 0.95);
+      p.px = pos.x + rand(-0.5, 0.5) * s; p.py = pos.y + rand(0, 0.4); p.pz = pos.z + rand(-0.5, 0.5) * s;
+      p.vx = Math.cos(a) * rand(0.8, 4.2) * s; p.vy = rand(3.5, 8.5) * s; p.vz = Math.sin(a) * rand(0.8, 4.2) * s;
+      p.drag = 1.9; p.buoyancy = 2.2; p.startScale = rand(0.45, 0.85) * s; p.endScale = rand(1.5, 2.7) * s;
+      p.rot = a; p.rotSpeed = rand(-1.4, 1.4);
+      p.r0 = 0.80; p.g0 = 0.88; p.b0 = 0.92; p.rMid = 0.60; p.gMid = 0.72; p.bMid = 0.78; p.midFrac = 0.4;
+      p.r1 = 0.4; p.g1 = 0.52; p.b1 = 0.58; p.peakAlpha = 0.55; p.fadeInFrac = 0.08;
     }
   }
 
   public spawnRocketTrail(pos: Vec3, scaleMul = 1, bright = 0): void {
     const p = this.smoke();
-    Object.assign(p, { age: 0, maxAge: rand(0.45, 0.8), px: pos.x, py: pos.y, pz: pos.z,
-      vx: rand(-0.25, 0.25), vy: rand(0.2, 0.8), vz: rand(-0.25, 0.25), drag: 1.2, buoyancy: 0.3,
-      startScale: 0.28 * scaleMul, endScale: 1.3 * scaleMul, rot: Math.random() * 6.28, rotSpeed: rand(-1.5, 1.5),
-      r0: 0.55 + bright * 0.4, g0: 0.50 + bright * 0.4, b0: 0.44 + bright * 0.4,
-      rMid: 0.28, gMid: 0.27, bMid: 0.25, midFrac: 0.35, r1: 0.18, g1: 0.18, b1: 0.17,
-      peakAlpha: 0.42, fadeInFrac: 0.08 });
+    p.age = 0; p.maxAge = rand(0.45, 0.8); p.px = pos.x; p.py = pos.y; p.pz = pos.z;
+    p.vx = rand(-0.25, 0.25); p.vy = rand(0.2, 0.8); p.vz = rand(-0.25, 0.25);
+    p.drag = 1.2; p.buoyancy = 0.3; p.startScale = 0.28 * scaleMul; p.endScale = 1.3 * scaleMul;
+    p.rot = Math.random() * 6.28; p.rotSpeed = rand(-1.5, 1.5);
+    p.r0 = 0.55 + bright * 0.4; p.g0 = 0.50 + bright * 0.4; p.b0 = 0.44 + bright * 0.4;
+    p.rMid = 0.28; p.gMid = 0.27; p.bMid = 0.25; p.midFrac = 0.35;
+    p.r1 = 0.18; p.g1 = 0.18; p.b1 = 0.17; p.peakAlpha = 0.42; p.fadeInFrac = 0.08;
   }
 
   public spawnRocketBackblast(pos: Vec3, launchDir: Vec3): void {
     for (let i = 0; i < 7; i++) {
       const p = this.smoke(), d = this._v2.copy(launchDir).normalize();
-      Object.assign(p, { age: 0, maxAge: rand(0.5, 1.1), px: pos.x, py: pos.y, pz: pos.z,
-        vx: -d.x * rand(3, 8) + rand(-1, 1), vy: rand(0.2, 1.5), vz: -d.z * rand(3, 8) + rand(-1, 1),
-        drag: 2.2, buoyancy: 0.5, startScale: 0.4, endScale: 2.1, rot: Math.random() * 6.28, rotSpeed: rand(-1.5, 1.5),
-        r0: 0.72, g0: 0.70, b0: 0.66, rMid: 0.55, gMid: 0.54, bMid: 0.52, midFrac: 0.35,
-        r1: 0.45, g1: 0.45, b1: 0.44, peakAlpha: 0.22, fadeInFrac: 0.08 });
+      p.age = 0; p.maxAge = rand(0.5, 1.1); p.px = pos.x; p.py = pos.y; p.pz = pos.z;
+      p.vx = -d.x * rand(3, 8) + rand(-1, 1); p.vy = rand(0.2, 1.5); p.vz = -d.z * rand(3, 8) + rand(-1, 1);
+      p.drag = 2.2; p.buoyancy = 0.5; p.startScale = 0.4; p.endScale = 2.1;
+      p.rot = Math.random() * 6.28; p.rotSpeed = rand(-1.5, 1.5);
+      p.r0 = 0.72; p.g0 = 0.70; p.b0 = 0.66; p.rMid = 0.55; p.gMid = 0.54; p.bMid = 0.52; p.midFrac = 0.35;
+      p.r1 = 0.45; p.g1 = 0.45; p.b1 = 0.44; p.peakAlpha = 0.22; p.fadeInFrac = 0.08;
     }
   }
 
   public spawnWreckFire(x: number, y: number, z: number, scale = 1): void {
     if (!this.wreckFxVisible) return;
     const f = this.fire();
-    Object.assign(f, { age: 0, maxAge: rand(0.35, 0.7), px: x + rand(-0.22, 0.22) * scale,
-      py: y + rand(-0.08, 0.15) * scale, pz: z + rand(-0.22, 0.22) * scale,
-      vx: rand(-0.5, 0.5), vy: rand(0.9, 2) * scale, vz: rand(-0.5, 0.5),
-      s0: rand(0.18, 0.32) * scale, s1: rand(0.5, 0.9) * scale, seed: Math.random() * 100,
-      r0: 2, g0: 1.4, b0: 0.5, r1: 0.6, g1: 0.1, b1: 0.02, alpha0: rand(0.65, 0.95) });
-    this.fireMesh.setAttributeAt(this.fireActive[this.fireActive.length - 1], 'aSeed', f.seed);
+    f.age = 0; f.maxAge = rand(0.35, 0.7);
+    f.px = x + rand(-0.22, 0.22) * scale; f.py = y + rand(-0.08, 0.15) * scale; f.pz = z + rand(-0.22, 0.22) * scale;
+    f.vx = rand(-0.5, 0.5); f.vy = rand(0.9, 2) * scale; f.vz = rand(-0.5, 0.5);
+    f.s0 = rand(0.18, 0.32) * scale; f.s1 = rand(0.5, 0.9) * scale; f.seed = Math.random() * 100;
+    f.r0 = 2; f.g0 = 1.4; f.b0 = 0.5; f.r1 = 0.6; f.g1 = 0.1; f.b1 = 0.02; f.alpha0 = rand(0.65, 0.95);
   }
 
   public spawnEmbers(x: number, y: number, z: number, count: number): void {
     if (!this.wreckFxVisible) return;
     for (let i = 0; i < count; i++) {
       const p = this.spark();
-      Object.assign(p, { age: 0, maxAge: rand(0.5, 1.4), px: x + rand(-0.7, 0.7), py: y + rand(0, 0.5), pz: z + rand(-0.7, 0.7),
-        vx: rand(-1.6, 1.6), vy: rand(2.5, 7), vz: rand(-1.6, 1.6), drag: 0.7, gravity: 6.5,
-        width: 0.05, baseLen: 0.15, stretch: 0.035, floorY: -999, r0: 7, g0: 3.4, b0: 0.9, r1: 2.6, g1: 0.45, b1: 0.04 });
+      p.age = 0; p.maxAge = rand(0.5, 1.4);
+      p.px = x + rand(-0.7, 0.7); p.py = y + rand(0, 0.5); p.pz = z + rand(-0.7, 0.7);
+      p.vx = rand(-1.6, 1.6); p.vy = rand(2.5, 7); p.vz = rand(-1.6, 1.6); p.drag = 0.7; p.gravity = 6.5;
+      p.width = 0.05; p.baseLen = 0.15; p.stretch = 0.035; p.floorY = -999;
+      p.r0 = 7; p.g0 = 3.4; p.b0 = 0.9; p.r1 = 2.6; p.g1 = 0.45; p.b1 = 0.04;
     }
   }
 
@@ -518,12 +540,10 @@ export class EffectsManager {
       slot.vz = vel.z * 0.5 + rz * side * spread - cosH * back + rand(-1.5, 1.5);
       slot.emitAccum = 0;
       const f = this.flash();
-      Object.assign(f, {
-        age: 0, maxAge: 0.16, px: slot.x, py: slot.y, pz: slot.z,
-        vx: slot.vx * 0.25, vy: slot.vy * 0.25, vz: slot.vz * 0.25,
-        startScaleX: 1.4, startScaleY: 1.4, endScaleX: 2.6, endScaleY: 2.6,
-        rot: Math.random() * 6.28, rotSpeed: 0, r: 9.5, g: 7.2, b: 3.6,
-      });
+      f.age = 0; f.maxAge = 0.16; f.px = slot.x; f.py = slot.y; f.pz = slot.z;
+      f.vx = slot.vx * 0.25; f.vy = slot.vy * 0.25; f.vz = slot.vz * 0.25;
+      f.startScaleX = 1.4; f.startScaleY = 1.4; f.endScaleX = 2.6; f.endScaleY = 2.6;
+      f.rot = Math.random() * 6.28; f.rotSpeed = 0; f.r = 9.5; f.g = 7.2; f.b = 3.6;
     }
   }
 
@@ -543,15 +563,17 @@ export class EffectsManager {
   public spawnWreckSmoke(pos: Vec3): void {
     if (!this.wreckFxVisible) return;
     const p = this.smoke();
-    Object.assign(p, { age: 0, maxAge: rand(4.5, 7), px: pos.x + rand(-0.9, 0.9), py: pos.y + rand(0.4, 1.4), pz: pos.z + rand(-0.9, 0.9),
-      vx: rand(-0.3, 1.7), vy: rand(3.2, 5.2), vz: rand(-0.3, 1.3), drag: 0.5, buoyancy: 1.05,
-      startScale: rand(2.4, 3.4), endScale: rand(9, 13), rot: Math.random() * 6.28, rotSpeed: rand(-0.85, 0.85),
-      r0: 2.6, g0: 0.85, b0: 0.14, rMid: 0.11, gMid: 0.10, bMid: 0.095, midFrac: 0.16,
-      r1: 0.065, g1: 0.065, b1: 0.07, peakAlpha: 0.8, fadeInFrac: 0.12 });
+    p.age = 0; p.maxAge = rand(4.5, 7);
+    p.px = pos.x + rand(-0.9, 0.9); p.py = pos.y + rand(0.4, 1.4); p.pz = pos.z + rand(-0.9, 0.9);
+    p.vx = rand(-0.3, 1.7); p.vy = rand(3.2, 5.2); p.vz = rand(-0.3, 1.3); p.drag = 0.5; p.buoyancy = 1.05;
+    p.startScale = rand(2.4, 3.4); p.endScale = rand(9, 13); p.rot = Math.random() * 6.28; p.rotSpeed = rand(-0.85, 0.85);
+    p.r0 = 2.6; p.g0 = 0.85; p.b0 = 0.14; p.rMid = 0.11; p.gMid = 0.10; p.bMid = 0.095; p.midFrac = 0.16;
+    p.r1 = 0.065; p.g1 = 0.065; p.b1 = 0.07; p.peakAlpha = 0.8; p.fadeInFrac = 0.12;
     const f = this.flash();
-    Object.assign(f, { age: 0, maxAge: rand(0.18, 0.34), px: pos.x, py: pos.y + 0.8, pz: pos.z,
-      vx: rand(-0.4, 0.4), vy: rand(1.2, 2.4), vz: rand(-0.4, 0.4), startScaleX: 0.7, startScaleY: 0.8,
-      endScaleX: 0.5, endScaleY: 1.2, rot: Math.random() * 6.28, rotSpeed: rand(-2, 2), r: 4.5, g: 1.65, b: 0.25 });
+    f.age = 0; f.maxAge = rand(0.18, 0.34); f.px = pos.x; f.py = pos.y + 0.8; f.pz = pos.z;
+    f.vx = rand(-0.4, 0.4); f.vy = rand(1.2, 2.4); f.vz = rand(-0.4, 0.4);
+    f.startScaleX = 0.7; f.startScaleY = 0.8; f.endScaleX = 0.5; f.endScaleY = 1.2;
+    f.rot = Math.random() * 6.28; f.rotSpeed = rand(-2, 2); f.r = 4.5; f.g = 1.65; f.b = 0.25;
   }
 
   public consumeCameraShake(listenerPos: Vec3): number {
@@ -608,22 +630,18 @@ export class EffectsManager {
         fl.emitAccum = 0;
         const f = this.flash();
         const burnFade = Math.max(0.25, 1 - fl.age / fl.maxAge);
-        Object.assign(f, {
-          age: 0, maxAge: 0.09, px: fl.x, py: fl.y, pz: fl.z,
-          vx: fl.vx * 0.15, vy: fl.vy * 0.15, vz: fl.vz * 0.15,
-          startScaleX: 1.55 * burnFade, startScaleY: 1.55 * burnFade,
-          endScaleX: 0.75 * burnFade, endScaleY: 0.75 * burnFade,
-          rot: Math.random() * 6.28, rotSpeed: 0, r: 9.8, g: 7.4, b: 3.4,
-        });
+        f.age = 0; f.maxAge = 0.09; f.px = fl.x; f.py = fl.y; f.pz = fl.z;
+        f.vx = fl.vx * 0.15; f.vy = fl.vy * 0.15; f.vz = fl.vz * 0.15;
+        f.startScaleX = 1.55 * burnFade; f.startScaleY = 1.55 * burnFade;
+        f.endScaleX = 0.75 * burnFade; f.endScaleY = 0.75 * burnFade;
+        f.rot = Math.random() * 6.28; f.rotSpeed = 0; f.r = 9.8; f.g = 7.4; f.b = 3.4;
         const p = this.smoke();
-        Object.assign(p, {
-          age: 0, maxAge: rand(0.95, 1.55), px: fl.x, py: fl.y, pz: fl.z,
-          vx: rand(-0.4, 0.4), vy: rand(0.3, 1.0), vz: rand(-0.4, 0.4),
-          drag: 1.4, buoyancy: 0.5, startScale: 0.38, endScale: 2.1,
-          rot: Math.random() * 6.28, rotSpeed: rand(-1.2, 1.2),
-          r0: 0.96, g0: 0.94, b0: 0.88, rMid: 0.78, gMid: 0.77, bMid: 0.74, midFrac: 0.35,
-          r1: 0.60, g1: 0.60, b1: 0.58, peakAlpha: 0.46, fadeInFrac: 0.08,
-        });
+        p.age = 0; p.maxAge = rand(0.95, 1.55); p.px = fl.x; p.py = fl.y; p.pz = fl.z;
+        p.vx = rand(-0.4, 0.4); p.vy = rand(0.3, 1.0); p.vz = rand(-0.4, 0.4);
+        p.drag = 1.4; p.buoyancy = 0.5; p.startScale = 0.38; p.endScale = 2.1;
+        p.rot = Math.random() * 6.28; p.rotSpeed = rand(-1.2, 1.2);
+        p.r0 = 0.96; p.g0 = 0.94; p.b0 = 0.88; p.rMid = 0.78; p.gMid = 0.77; p.bMid = 0.74; p.midFrac = 0.35;
+        p.r1 = 0.60; p.g1 = 0.60; p.b1 = 0.58; p.peakAlpha = 0.46; p.fadeInFrac = 0.08;
       }
     }
 
@@ -631,7 +649,7 @@ export class EffectsManager {
     for (let k = this.fireActive.length - 1; k >= 0; k--) {
       const i = this.fireActive[k], p = this.firePool[i];
       p.age += step;
-      if (p.age >= p.maxAge) { p.active = false; this.fireActive.splice(k, 1); continue; }
+      if (p.age >= p.maxAge) { p.active = false; const last = this.fireActive.length - 1; if (k !== last) this.fireActive[k] = this.fireActive[last]; this.fireActive.pop(); continue; }
       const t = p.age / p.maxAge, damp = Math.exp(-1.6 * step);
       p.vx *= damp; p.vy *= damp; p.vz *= damp;
       p.px += p.vx * step; p.py += p.vy * step; p.pz += p.vz * step;
@@ -650,7 +668,7 @@ export class EffectsManager {
     for (let k = this.smokeActive.length - 1; k >= 0; k--) {
       const i = this.smokeActive[k], p = this.smokePool[i];
       p.age += step;
-      if (p.age >= p.maxAge) { p.active = false; this.smokeActive.splice(k, 1); continue; }
+      if (p.age >= p.maxAge) { p.active = false; const last = this.smokeActive.length - 1; if (k !== last) this.smokeActive[k] = this.smokeActive[last]; this.smokeActive.pop(); continue; }
       const t = p.age / p.maxAge, damp = Math.exp(-p.drag * step);
       p.vx *= damp; p.vy = p.vy * damp + p.buoyancy * step; p.vz *= damp;
       p.px += p.vx * step; p.py += p.vy * step; p.pz += p.vz * step; p.rot += p.rotSpeed * step;
@@ -677,7 +695,7 @@ export class EffectsManager {
     for (let k = this.flashActive.length - 1; k >= 0; k--) {
       const i = this.flashActive[k], p = this.flashPool[i];
       p.age += step;
-      if (p.age >= p.maxAge) { p.active = false; this.flashActive.splice(k, 1); continue; }
+      if (p.age >= p.maxAge) { p.active = false; const last = this.flashActive.length - 1; if (k !== last) this.flashActive[k] = this.flashActive[last]; this.flashActive.pop(); continue; }
       const t = p.age / p.maxAge, fade = (1 - t) ** 2;
       p.px += p.vx * step; p.py += p.vy * step; p.pz += p.vz * step; p.rot += p.rotSpeed * step;
       this.billboard(p.px, p.py, p.pz, p.startScaleX + (p.endScaleX - p.startScaleX) * t,
@@ -693,7 +711,7 @@ export class EffectsManager {
     for (let k = this.sparkActive.length - 1; k >= 0; k--) {
       const i = this.sparkActive[k], p = this.sparkPool[i];
       p.age += step;
-      if (p.age >= p.maxAge) { p.active = false; this.sparkActive.splice(k, 1); continue; }
+      if (p.age >= p.maxAge) { p.active = false; const last = this.sparkActive.length - 1; if (k !== last) this.sparkActive[k] = this.sparkActive[last]; this.sparkActive.pop(); continue; }
       const damp = Math.exp(-p.drag * step);
       p.vx *= damp; p.vy = p.vy * damp - p.gravity * step; p.vz *= damp;
       p.px += p.vx * step; p.py += p.vy * step; p.pz += p.vz * step;
@@ -721,7 +739,7 @@ export class EffectsManager {
     for (let k = this.ringActive.length - 1; k >= 0; k--) {
       const i = this.ringActive[k], p = this.ringPool[i];
       p.age += step;
-      if (p.age >= p.maxAge) { p.active = false; this.ringActive.splice(k, 1); continue; }
+      if (p.age >= p.maxAge) { p.active = false; const last = this.ringActive.length - 1; if (k !== last) this.ringActive[k] = this.ringActive[last]; this.ringActive.pop(); continue; }
       const t = p.age / p.maxAge, radius = p.startRadius + (p.endRadius - p.startRadius) * (1 - (1 - t) ** 2.4);
       this._pos.set(p.px, p.py, p.pz); this._quat.set(p.qx, p.qy, p.qz, p.qw); this._scale.set(radius, 1, radius);
       const outIdx = out++;

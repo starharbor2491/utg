@@ -22,13 +22,14 @@ import { buildF22RaptorRig } from './models/F22Raptor';
 import { buildRocketLauncherRig } from './models/RocketLauncher';
 import { buildSupportVehicleRig } from './models/SupportVehicle';
 import { buildLittleBirdRig } from './models/LittleBird';
+import { GeoBucket } from './models/GeoBucket';
 import { addMovingTracks, removeBakedTracks } from './models/Tracks';
 import { setApp } from './engine/app';
 import { box, cylinder, extrude, Geo, lathe, roundedBox, Shape, torus } from './engine/geometry';
 import { createHdrTexture } from './engine/hdr';
-import { addShaderHooks, applyRealisticArmorShader, standard } from './engine/materials';
-import { Box3, Mat4, Vec2, Vec3, applyMat4, degToRad } from './engine/math';
-import { findByName, group, meshNode, userData, worldBounds } from './engine/scene';
+import { applyRealisticArmorShader, isSharedMaterial, markSharedMaterial, standard } from './engine/materials';
+import { Mat4, Vec2, Vec3, degToRad } from './engine/math';
+import { findByName, group, isSharedMesh, markSharedMesh, meshNode, worldBounds } from './engine/scene';
 import type { Team, VehicleClass } from './types';
 
 export type ModelKey =
@@ -52,7 +53,7 @@ export interface InstantiatedTankRig {
   steerNodes: Entity[];
   rocketMeshes: Entity[];
   articulate?: (gunPitch: number) => void;
-  tracks?: { side: 'L' | 'R'; advance: (meters: number) => void }[];
+  tracks?: { side: 'L' | 'R'; advance: (meters: number) => void; dispose?: () => void }[];
   spinRotors?: (dt: number) => void;
   spinGatling?: (dt: number) => void;
   setGear?: (deployed: boolean) => void;
@@ -106,12 +107,6 @@ async function decodeEmbeddedGzipAsset(b64Gzip: string): Promise<Uint8Array> {
   return new Uint8Array(await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
 }
 
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(binary);
-}
-
 async function embeddedUrl(path: string, mime: string): Promise<string | null> {
   const encoded = window.__EMBEDDED_VFS__?.[path];
   if (!encoded) return null;
@@ -155,39 +150,47 @@ export async function loadAllGameAssets(
   setApp(app);
   await initializeDecoders();
   const modelKeys = Object.keys(MODEL_PATHS) as ModelKey[];
-  const totalTasks = modelKeys.length + 5;
+  const totalTasks = modelKeys.length + 3;
   let completed = 0;
   const bump = (label: string) => onProgress?.(Math.min(0.98, ++completed / totalTasks), label);
   const models = {} as Record<ModelKey, Entity>;
 
   await Promise.all(modelKeys.map(async (key) => {
     const url = await assetUrl(MODEL_PATHS[key], 'model/gltf-binary');
-    const container = await loadContainer(app, url, key);
-    const root = container.instantiateRenderEntity();
-    root.name = key;
-    prepareModelMaterialsAndShadows(root, key);
-    models[key] = root;
-    bump(`Loaded ${key.replace(/_/g, ' ')}`);
+    try {
+      const container = await loadContainer(app, url, key);
+      const root = container.instantiateRenderEntity();
+      root.name = key;
+      prepareModelMaterialsAndShadows(root, key);
+      models[key] = root;
+      bump(`Loaded ${key.replace(/_/g, ' ')}`);
+    } finally {
+      if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+    }
   }));
 
   const maxAniso = Math.min(4, app.graphicsDevice.maxAnisotropy);
   const loadTiledTex = async (url: string, isSRGB: boolean, label: string): Promise<Texture> => {
     const src = await assetUrl(url, 'image/jpeg');
-    const img = new Image();
-    img.src = src;
-    await img.decode();
-    const tex = new Texture(app.graphicsDevice, {
-      width: img.width,
-      height: img.height,
-      format: isSRGB ? PIXELFORMAT_SRGBA8 : PIXELFORMAT_RGBA8,
-      mipmaps: true,
-      addressU: ADDRESS_REPEAT,
-      addressV: ADDRESS_REPEAT,
-      anisotropy: maxAniso,
-    });
-    tex.setSource(img);
-    bump(label);
-    return tex;
+    try {
+      const img = new Image();
+      img.src = src;
+      await img.decode();
+      const tex = new Texture(app.graphicsDevice, {
+        width: img.width,
+        height: img.height,
+        format: isSRGB ? PIXELFORMAT_SRGBA8 : PIXELFORMAT_RGBA8,
+        mipmaps: true,
+        addressU: ADDRESS_REPEAT,
+        addressV: ADDRESS_REPEAT,
+        anisotropy: maxAniso,
+      });
+      tex.setSource(img);
+      bump(label);
+      return tex;
+    } finally {
+      if (src.startsWith('blob:')) URL.revokeObjectURL(src);
+    }
   };
 
   const loadHdrSky = async (url: string): Promise<Texture> => {
@@ -204,11 +207,9 @@ export async function loadAllGameAssets(
     return createHdrTexture(app.graphicsDevice, buffer, 'sky');
   };
 
-  const [grassColor, grassNormal, dirtColor, dirtNormal, hdrTex] = await Promise.all([
+  const [grassColor, dirtColor, hdrTex] = await Promise.all([
     loadTiledTex('./assets/textures/terrain/grass_color.jpg', true, 'Terrain grass albedo'),
-    loadTiledTex('./assets/textures/terrain/grass_normal.jpg', false, 'Terrain grass normal'),
     loadTiledTex('./assets/textures/terrain/dirt_color.jpg', true, 'Terrain dirt albedo'),
-    loadTiledTex('./assets/textures/terrain/dirt_normal.jpg', false, 'Terrain dirt normal'),
     loadHdrSky('./assets/hdri/sky.hdr'),
   ]);
   const skyBox = EnvLighting.generateSkyboxCubemap(hdrTex);
@@ -219,7 +220,7 @@ export async function loadAllGameAssets(
   onProgress?.(1, 'Ready');
   return {
     models,
-    terrainTextures: { grassColor, grassNormal, grassRoughness: grassNormal, dirtColor, dirtNormal, dirtRoughness: dirtNormal },
+    terrainTextures: { grassColor, grassNormal: grassColor, grassRoughness: grassColor, dirtColor, dirtNormal: dirtColor, dirtRoughness: dirtColor },
     skyEnvAtlas,
     skyBox,
   };
@@ -249,6 +250,8 @@ function prepareModelMaterialsAndShadows(root: Entity, key: ModelKey): void {
       }
     }
     for (const mi of obj.render?.meshInstances ?? []) {
+      if (mi.mesh) markSharedMesh(mi.mesh);
+      if (mi.material) markSharedMaterial(mi.material);
       const mat = mi.material as StandardMaterial;
       if (!(mat instanceof StandardMaterial)) continue;
       mat.reflectivity = isFoliage ? 0.8 : 1.08;
@@ -301,6 +304,27 @@ export function instantiateTankRig(assets: LoadedGameAssets, vehicleClass: Vehic
   const tracked = vehicleClass === 'normal' || vehicleClass === 'heavy' || vehicleClass === 'ifv';
   if (tracked && removeBakedTracks(rig, vehicleClass === 'ifv')) addMovingTracks(rig);
   return rig;
+}
+
+/** Releases all GPU buffers, owned procedural meshes, cloned materials, and scene entities belonging to a rig. */
+export function disposeRig(rig: InstantiatedTankRig): void {
+  if (rig.tracks) {
+    for (const t of rig.tracks) t.dispose?.();
+    rig.tracks.length = 0;
+  }
+  const ownedMaterials = new Set<Material>();
+  const ownedMeshes = new Set<NonNullable<Entity['render']>['meshInstances'][number]['mesh']>();
+  rig.root.forEach((node) => {
+    const mis = (node as Entity).render?.meshInstances;
+    if (!mis) return;
+    for (const mi of mis) {
+      if (mi.material && !isSharedMaterial(mi.material)) ownedMaterials.add(mi.material);
+      if (mi.mesh && !isSharedMesh(mi.mesh)) ownedMeshes.add(mi.mesh);
+    }
+  });
+  rig.root.destroy();
+  for (const mat of ownedMaterials) mat.destroy();
+  for (const mesh of ownedMeshes) mesh?.destroy();
 }
 
 function buildVehicleRig(assets: LoadedGameAssets, vehicleClass: VehicleClass, team: Team): InstantiatedTankRig {
@@ -473,40 +497,36 @@ function buildM2HumveeGun(
   const shieldMat = standard({ color: isBlue ? '#3d4a34' : '#544a38', roughness: 0.58, metalness: 0.3, doubleSided: true });
   applyRealisticArmorShader(shieldMat, 'm2-shield');
   const sightGlassMat = standard({ color: '#16222c', roughness: 0.15, metalness: 0.6 });
-  const part = (parent: Entity, geo: Geo, mat: Material, x = 0, y = 0, z = 0, cast = false) => {
-    const node = meshNode(geo, mat, parent, { castShadows: cast, receiveShadows: true });
-    node.setLocalPosition(x, y, z);
-    return node;
-  };
-  const receiver = part(recoilGroup, roundedBox(0.16, 0.20, 0.62, 3, 0.025), steelMat, 0, 0.05, 0.15, true);
-  const topCover = part(recoilGroup, roundedBox(0.14, 0.05, 0.5, 2, 0.015), steelMat, 0, 0.16, 0.15);
+  const recB = new GeoBucket();
+  recB.put(steelMat, roundedBox(0.16, 0.20, 0.62, 2, 0.025), 0, 0.05, 0.15);
+  recB.put(steelMat, roundedBox(0.14, 0.05, 0.5, 1, 0.015), 0, 0.16, 0.15);
   const barrelProfile = [new Vec2(0.026, 0.38), new Vec2(0.022, 0.55), new Vec2(0.019, 1.28), new Vec2(0.024, 1.42),
     new Vec2(0.028, 1.50), new Vec2(0.028, 1.58), new Vec2(0.02, 1.60), new Vec2(0, 1.60)];
-  const barrel = part(recoilGroup, lathe(barrelProfile, 16).rotateX(Math.PI / 2), steelMat, 0, 0, 0, true);
-  const hiderSlots = group('flash_hider_slots', recoilGroup);
-  for (let i = 0; i < 3; i++) part(hiderSlots, box(0.062, 0.014, 0.05), steelMat, 0, 0.026 - i * 0.001, 1.46 + i * 0.045);
+  recB.put(steelMat, lathe(barrelProfile, 14).rotateX(Math.PI / 2), 0, 0, 0);
+  for (let i = 0; i < 3; i++) recB.box(steelMat, 0.062, 0.014, 0.05, 0, 0.026 - i * 0.001, 1.46 + i * 0.045);
   for (let i = 0; i < 3; i++) {
-    part(recoilGroup, cylinder(0.032, 0.032, 0.085, 14, 1, true).rotateX(Math.PI / 2), steelMat, 0, 0, 0.46 + i * 0.115);
-    for (const sx of [-1, 1]) part(recoilGroup, box(0.009, 0.012, 0.038), steelMat, sx * 0.031, 0, 0.46 + i * 0.115);
+    recB.put(steelMat, cylinder(0.032, 0.032, 0.085, 12, 1, true).rotateX(Math.PI / 2), 0, 0, 0.46 + i * 0.115);
+    for (const sx of [-1, 1]) recB.box(steelMat, 0.009, 0.012, 0.038, sx * 0.031, 0, 0.46 + i * 0.115);
   }
-  part(recoilGroup, roundedBox(0.19, 0.018, 0.23, 2, 0.005), steelMat, 0, 0.12, 0.06);
-  part(recoilGroup, box(0.12, 0.025, 0.035), steelMat, -0.13, 0.04, -0.08);
-  const carryHandle = part(recoilGroup, torus(0.1, 0.011, 8, 14, Math.PI), steelMat, 0, 0.15, 0.15);
-  carryHandle.setLocalEulerAngles(0, 90, 180);
-  const gripGeo = roundedBox(0.04, 0.13, 0.05, 2, 0.014);
-  const gripL = part(recoilGroup, gripGeo, woodMat, 0.07, -0.03, -0.12); gripL.setLocalEulerAngles(-31.52, 0, 0);
-  const gripR = part(recoilGroup, gripGeo, woodMat, -0.07, -0.03, -0.12); gripR.setLocalEulerAngles(-31.52, 0, 0);
-  part(recoilGroup, cylinder(0.018, 0.018, 0.22, 10).rotateZ(Math.PI / 2), steelMat, 0, 0.015, -0.16);
-  for (const sx of [-1, 1]) part(recoilGroup, roundedBox(0.035, 0.055, 0.14, 2, 0.012), woodMat, sx * 0.105, 0.015, -0.19);
-  part(recoilGroup, roundedBox(0.19, 0.02, 0.26, 2, 0.008), steelMat, 0, 0.165, 0.12);
-  hullMeshes.push(receiver, barrel, topCover);
-  const trunnion = part(gunPivot, cylinder(0.04, 0.04, 0.34, 10), steelMat, 0, 0, -0.02); trunnion.setLocalEulerAngles(0, 0, 90);
-  const cheekGeo = roundedBox(0.035, 0.26, 0.4, 2, 0.012);
-  const cheekL = part(gunPivot, cheekGeo, shieldMat, 0.09, -0.03, -0.12);
-  const cheekR = part(gunPivot, cheekGeo, shieldMat, -0.09, -0.03, -0.12);
-  const ammoCan = part(gunPivot, roundedBox(0.17, 0.24, 0.4, 3, 0.025), steelMat, -0.17, -0.1, 0.15, true);
-  part(gunPivot, box(0.035, 0.07, 0.34), steelMat, -0.1, -0.04, 0.15);
-  for (let i = 0; i < 6; i++) part(gunPivot, box(0.018, 0.024, 0.065), steelMat, -0.12 + i * 0.021, 0.025, 0.12 + Math.sin(i * 0.6) * 0.012);
+  recB.put(steelMat, roundedBox(0.19, 0.018, 0.23, 1, 0.005), 0, 0.12, 0.06);
+  recB.box(steelMat, 0.12, 0.025, 0.035, -0.13, 0.04, -0.08);
+  recB.put(steelMat, torus(0.1, 0.011, 6, 12, Math.PI), 0, 0.15, 0.15, 0, Math.PI / 2, Math.PI);
+  const gripGeo = roundedBox(0.04, 0.13, 0.05, 1, 0.014);
+  recB.put(woodMat, gripGeo, 0.07, -0.03, -0.12, degToRad(-31.52), 0, 0);
+  recB.put(woodMat, gripGeo, -0.07, -0.03, -0.12, degToRad(-31.52), 0, 0);
+  recB.put(steelMat, cylinder(0.018, 0.018, 0.22, 10).rotateZ(Math.PI / 2), 0, 0.015, -0.16);
+  for (const sx of [-1, 1]) recB.put(woodMat, roundedBox(0.035, 0.055, 0.14, 1, 0.012), sx * 0.105, 0.015, -0.19);
+  recB.put(steelMat, roundedBox(0.19, 0.02, 0.26, 1, 0.008), 0, 0.165, 0.12);
+  recB.flush(recoilGroup, hullMeshes, true);
+
+  const pivB = new GeoBucket();
+  pivB.cyl(steelMat, 0.04, 0.04, 0.34, 10, 0, 0, -0.02, 0, 0, Math.PI / 2);
+  const cheekGeo = roundedBox(0.035, 0.26, 0.4, 1, 0.012);
+  pivB.put(shieldMat, cheekGeo, 0.09, -0.03, -0.12);
+  pivB.put(shieldMat, cheekGeo, -0.09, -0.03, -0.12);
+  pivB.put(steelMat, roundedBox(0.17, 0.24, 0.4, 2, 0.025), -0.17, -0.1, 0.15);
+  pivB.box(steelMat, 0.035, 0.07, 0.34, -0.1, -0.04, 0.15);
+  for (let i = 0; i < 6; i++) pivB.box(steelMat, 0.018, 0.024, 0.065, -0.12 + i * 0.021, 0.025, 0.12 + Math.sin(i * 0.6) * 0.012);
   const sRo = 0.43, sRi = 0.416, sHalf = degToRad(54), sCtr = -Math.PI / 2, sGap = degToRad(12);
   const shieldGeos: Geo[] = [];
   for (const [a0, a1] of [[sCtr - sHalf, sCtr - sGap], [sCtr + sGap, sCtr + sHalf]] as const) {
@@ -514,25 +534,24 @@ function buildM2HumveeGun(
     shape.absarc(0, 0, sRo, a0, a1, false).absarc(0, 0, sRi, a1, a0, true).closePath();
     shieldGeos.push(extrude(shape, { depth: 0.38, bevelEnabled: false, steps: 1 }).rotateX(-Math.PI / 2).translate(0, -0.19, 0));
   }
-  const shield = part(gunPivot, Geo.merge(shieldGeos)!, shieldMat, 0, 0, 0.1, true);
-  part(gunPivot, roundedBox(0.11, 0.1, 0.14, 2, 0.015), steelMat, 0, 0.16, 0.58);
-  part(gunPivot, box(0.085, 0.05, 0.02), sightGlassMat, 0, 0.17, 0.65);
-  part(gunPivot, box(0.1, 0.065, 0.015), steelMat, 0, 0.17, 0.66);
-  hullMeshes.push(cheekL, cheekR, shield, ammoCan);
+  pivB.put(shieldMat, Geo.merge(shieldGeos)!, 0, 0, 0.1);
+  pivB.put(steelMat, roundedBox(0.11, 0.1, 0.14, 1, 0.015), 0, 0.16, 0.58);
+  pivB.box(sightGlassMat, 0.085, 0.05, 0.02, 0, 0.17, 0.65);
+  pivB.box(steelMat, 0.1, 0.065, 0.015, 0, 0.17, 0.66);
   // Side-mounted twin TOW-2 ATGM launcher pod for the Recon/Tank-Hunter Humvee
-  const towBracket = part(gunPivot, roundedBox(0.24, 0.08, 0.24, 2, 0.015), steelMat, 0.20, 0.08, 0.08, true);
-  const towBox = part(gunPivot, roundedBox(0.24, 0.34, 1.12, 2, 0.025), shieldMat, 0.36, 0.14, 0.22, true);
-  const towTubeGeo = cylinder(0.072, 0.072, 1.24, 12).rotateX(Math.PI / 2);
+  pivB.put(steelMat, roundedBox(0.24, 0.08, 0.24, 1, 0.015), 0.20, 0.08, 0.08);
+  pivB.put(shieldMat, roundedBox(0.24, 0.34, 1.12, 1, 0.025), 0.36, 0.14, 0.22);
+  const towTubeGeo = cylinder(0.072, 0.072, 1.24, 10).rotateX(Math.PI / 2);
   const towMissileGeo = cylinder(0.056, 0.056, 0.30, 10).rotateX(Math.PI / 2);
   const towMat = standard({ color: isBlue ? '#4e738c' : '#a25c42', roughness: 0.45, metalness: 0.35 });
   for (const ty of [0.06, 0.22]) {
-    part(gunPivot, towTubeGeo, steelMat, 0.36, ty, 0.22, true);
+    pivB.put(steelMat, towTubeGeo, 0.36, ty, 0.22);
     const round = group(`humvee_tow_${rocketMeshes.length}`, gunPivot);
     round.setLocalPosition(0.36, ty, 0.72);
     meshNode(towMissileGeo, towMat, round, { castShadows: false, receiveShadows: true });
     rocketMeshes.push(round);
   }
-  hullMeshes.push(towBracket, towBox);
+  pivB.flush(gunPivot, hullMeshes, true);
   muzzleNode.setLocalPosition(0.36, 0.14, 0.90);
   coaxNode.setLocalPosition(0, 0.05, 1.62);
   recoilGroup.addChild(muzzleNode);

@@ -2,13 +2,14 @@ import type { Mesh, StandardMaterial } from 'playcanvas';
 import type { InstantiatedTankRig } from '../AssetLoader';
 import { box, cylinder, extrude, Geo, geoFromMesh, Path, roundedBox, Shape } from '../engine/geometry';
 import { InstancedMesh } from '../engine/instancing';
-import { standard } from '../engine/materials';
+import { markSharedMaterial, standard } from '../engine/materials';
 import { composeMat, euclideanModulo, Mat4, Quat, Vec3, worldToLocal } from '../engine/math';
-import { findByName, meshInstanceOf, meshNode, rememberGeo, userData } from '../engine/scene';
+import { findByName, markSharedMesh, meshInstanceOf, meshNode, rememberGeo, userData } from '../engine/scene';
 import { applySurfaceFinish } from './SurfaceFinish';
 
 let material: StandardMaterial | null = null;
 const beltMaterial = standard({ color: '#252822', roughness: 0.92, metalness: 0.24 });
+markSharedMaterial(beltMaterial);
 const trimmedHulls = new WeakMap<Mesh, Geo>();
 const trackShoes = new Map<string, Geo>();
 
@@ -29,6 +30,7 @@ function trackShoe(width: number, length: number): Geo {
     const pinFront = cylinder(0.0045, 0.0045, width * 0.94, 6).rotateZ(Math.PI / 2).translate(0, 0.026, length * 0.39);
     const pinRear = cylinder(0.0045, 0.0045, width * 0.94, 6).rotateZ(Math.PI / 2).translate(0, 0.026, -length * 0.39);
     geo = Geo.merge([body, bar, padL, padR, guide, pinFront, pinRear])!;
+    markSharedMesh(geo.toMesh());
     trackShoes.set(key, geo);
   }
   return geo;
@@ -68,6 +70,7 @@ export function removeBakedTracks(rig: InstantiatedTankRig, ifv: boolean): boole
     trimmedHulls.set(source, trimmed);
   }
   const mesh = trimmed.toMesh();
+  markSharedMesh(mesh);
   rememberGeo(mesh, trimmed);
   instance.mesh = mesh;
   userData(body).bakedTracksRemoved = true;
@@ -79,6 +82,7 @@ export function addMovingTracks(rig: InstantiatedTankRig): void {
   if (!material) {
     material = standard({ color: '#46483f', roughness: 0.86, metalness: 0.37 });
     applySurfaceFinish(material, 'track');
+    markSharedMaterial(material);
   }
   for (const side of ['L', 'R'] as const) {
     const wheels = rig.wheels.filter((w) => w.side === side);
@@ -126,6 +130,6 @@ export function addMovingTracks(rig: InstantiatedTankRig): void {
       mesh.update();
     };
     advance(0);
-    (rig.tracks ??= []).push({ side, advance });
+    (rig.tracks ??= []).push({ side, advance, dispose: () => mesh.destroy() });
   }
 }

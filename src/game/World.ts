@@ -217,9 +217,12 @@ export class World implements TerrainQuery {
   private static readonly GRASS_CHUNK = 40;
   private static readonly GRASS_VIEW = 155;
   private static readonly GRASS_CAPACITY = 6200;
+  private static readonly GRASS_CACHE_MAX = 96;
   private grassDensity = 1;
   private grassDirty = true;
   private grassChunks = new Map<number, { mats: Float32Array; cols: Float32Array; count: number } | null>();
+  private readonly dirtyPropBatches = new Set<InstancedMesh>();
+  private readonly _fallQuat = new Quat();
   private grassNeeded = new Set<number>();
   private grassComputeQueue: number[] = [];
   private _grassCellKey = -1;
@@ -357,8 +360,8 @@ export class World implements TerrainQuery {
     let mask = 1;
     for (let i = 0; i < this.riverProtos.length; i++) {
       const r = this.riverProtos[i];
-      const lat = Math.abs(z - this.riverCentreZProto(r, x));
-      const hw = this.riverHalfWidthProto(r, x);
+      const lat = Math.abs(z - this.riverCentreZ(r, x));
+      const hw = this.riverHalfWidth(r, x);
       const m = smoothstep(hw + innerPad, hw + outerPad, lat);
       if (m < mask) mask = m;
     }
@@ -656,11 +659,11 @@ export class World implements TerrainQuery {
     return undefined;
   }
 
-  private riverCentreZ(r: RiverDef, x: number): number {
+  private riverCentreZ(r: Omit<RiverDef, 'levels'>, x: number): number {
     return r.z0 + r.ampA * Math.sin(r.kA * x + r.phaseA) + r.ampB * Math.sin(r.kB * x + r.phaseB);
   }
 
-  private riverHalfWidth(r: RiverDef, x: number): number {
+  private riverHalfWidth(r: Omit<RiverDef, 'levels'>, x: number): number {
     return r.halfWBase + r.halfWAmp * Math.sin(r.halfWK * x + r.halfWPhase);
   }
 
@@ -697,8 +700,8 @@ export class World implements TerrainQuery {
       if (this.getRoadFactorAt(x, z) > 0.12) return false;
       // Out of river corridors (water + 8 m banks + mound radius margin)
       for (const rv of this.riverProtos) {
-        const lat = Math.abs(z - this.riverCentreZProto(rv, x));
-        if (lat < this.riverHalfWidthProto(rv, x) + 9 + r * 0.65) return false;
+        const lat = Math.abs(z - this.riverCentreZ(rv, x));
+        if (lat < this.riverHalfWidth(rv, x) + 9 + r * 0.65) return false;
       }
       // Keep mounds in valleys & gentle foothills rather than sheer mountain peaks
       if (this.rawSteppeHeight(x, z) > 22) return false;
@@ -725,8 +728,8 @@ export class World implements TerrainQuery {
       const rv = this.riverProtos[i % this.riverProtos.length];
       const x = -1520 + rng() * 3040;
       const side = rng() < 0.5 ? -1 : 1;
-      const cz = this.riverCentreZProto(rv, x);
-      const hw = this.riverHalfWidthProto(rv, x);
+      const cz = this.riverCentreZ(rv, x);
+      const hw = this.riverHalfWidth(rv, x);
       const z = cz + side * (hw + 20 + rng() * 28);
       const r = 14 + rng() * 14;
       const before = this.mounds.length;
@@ -742,14 +745,6 @@ export class World implements TerrainQuery {
       const h = 2.6 + rng() * 5.8;
       tryAdd(x, z, r, h);
     }
-  }
-
-  private riverCentreZProto(r: Omit<RiverDef, 'levels'>, x: number): number {
-    return r.z0 + r.ampA * Math.sin(r.kA * x + r.phaseA) + r.ampB * Math.sin(r.kB * x + r.phaseB);
-  }
-
-  private riverHalfWidthProto(r: Omit<RiverDef, 'levels'>, x: number): number {
-    return r.halfWBase + r.halfWAmp * Math.sin(r.halfWK * x + r.halfWPhase);
   }
 
   /** Sample terrain along each centreline and smooth into a gently flowing water level. */
@@ -872,6 +867,35 @@ export class World implements TerrainQuery {
     return this.obsVisitStamp;
   }
 
+  /** Spatial-hash circle query returning nearby non-destroyed obstacles into caller's scratch array. */
+  public queryObstaclesCircle(x: number, z: number, radius: number, out: ObstacleCollider[]): number {
+    const minCx = clamp(Math.floor((x - radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const maxCx = clamp(Math.floor((x + radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const minCz = clamp(Math.floor((z - radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const maxCz = clamp(Math.floor((z + radius - OBS_GRID_MIN) / OBS_CELL_SIZE), 0, OBS_GRID_DIM - 1);
+    const stamp = this.nextVisitStamp();
+    let count = 0;
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      const row = cz * OBS_GRID_DIM;
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const cell = this.obsGrid[row + cx];
+        for (let k = 0; k < cell.length; k++) {
+          const obs = cell[k];
+          if (obs._gridStamp === stamp) continue;
+          obs._gridStamp = stamp;
+          if (obs.destroyed) continue;
+          const dx = x - obs.x;
+          const dz = z - obs.z;
+          const rSum = obs.radius + radius;
+          if (dx * dx + dz * dz <= rSum * rSum) {
+            out[count++] = obs;
+          }
+        }
+      }
+    }
+    return count;
+  }
+
   /** Register a runtime obstacle (e.g. a settled wreck). Pass the same object to removeObstacle. */
   public addObstacle(obs: ObstacleCollider): void {
     const indexed = obs as IndexedObstacle;
@@ -944,9 +968,6 @@ export class World implements TerrainQuery {
     }
 
     this.heightGridReady = true;
-    geo.setAttribute('aRoadMask', roadAttr, 1, 'ATTR7');
-    geo.setAttribute('aMeadowDry', meadowAttr, 1, 'ATTR8');
-    geo.setAttribute('aRiverWet', wetAttr, 1, 'ATTR9');
     geo.computeNormals();
 
     const tex = this.assets.terrainTextures;
@@ -1085,8 +1106,70 @@ export class World implements TerrainQuery {
         dGlossiness = clamp(1.0 - terrainRoughness, 0.04, 0.93);`,
     });
 
-    const terrainMesh = meshNode(geo, mat, this.root, { name: 'steppe_terrain', castShadows: false, receiveShadows: true });
-    terrainMesh.setLocalPosition(0, 0, 0);
+    // Slice 512x512 terrain into an 8x8 grid of 64x64-segment tiles so PlayCanvas
+    // frustum-culls offscreen tiles and uses 16-bit index buffers while keeping
+    // global seamless normals computed above.
+    const TILE_GRID = 8;
+    const TILE_SEGS = TERRAIN_SEGMENTS / TILE_GRID;
+    const TILE_STRIDE = TILE_SEGS + 1;
+    const tileVertCount = TILE_STRIDE * TILE_STRIDE;
+    const sharedTileIndices: number[] = [];
+    for (let lz = 0; lz < TILE_SEGS; lz++) {
+      for (let lx = 0; lx < TILE_SEGS; lx++) {
+        const a = lz * TILE_STRIDE + lx;
+        const b = a + TILE_STRIDE;
+        sharedTileIndices.push(a, b, a + 1, a + 1, b, b + 1);
+      }
+    }
+    const terrainGroup = group('steppe_terrain', this.root);
+    const gPos = geo.positions;
+    const gNorm = geo.normals;
+    const gUv = geo.uvs;
+    for (let tz = 0; tz < TILE_GRID; tz++) {
+      const oz = tz * TILE_SEGS;
+      for (let tx = 0; tx < TILE_GRID; tx++) {
+        const ox = tx * TILE_SEGS;
+        const tPos = new Array<number>(tileVertCount * 3);
+        const tNorm = new Array<number>(tileVertCount * 3);
+        const tUv = new Array<number>(tileVertCount * 2);
+        const tRoad = new Float32Array(tileVertCount);
+        const tMeadow = new Float32Array(tileVertCount);
+        const tWet = new Float32Array(tileVertCount);
+        let li = 0;
+        for (let lz = 0; lz <= TILE_SEGS; lz++) {
+          const gz = oz + lz;
+          const rowBase = gz * TERRAIN_STRIDE + ox;
+          for (let lx = 0; lx <= TILE_SEGS; lx++) {
+            const gi = rowBase + lx;
+            const g3 = gi * 3;
+            const l3 = li * 3;
+            tPos[l3] = gPos[g3];
+            tPos[l3 + 1] = gPos[g3 + 1];
+            tPos[l3 + 2] = gPos[g3 + 2];
+            tNorm[l3] = gNorm[g3];
+            tNorm[l3 + 1] = gNorm[g3 + 1];
+            tNorm[l3 + 2] = gNorm[g3 + 2];
+            const g2 = gi * 2;
+            const l2 = li * 2;
+            tUv[l2] = gUv[g2];
+            tUv[l2 + 1] = gUv[g2 + 1];
+            tRoad[li] = roadAttr[gi];
+            tMeadow[li] = meadowAttr[gi];
+            tWet[li] = wetAttr[gi];
+            li++;
+          }
+        }
+        const tileGeo = new Geo(tPos, tNorm, tUv, sharedTileIndices.slice());
+        tileGeo.setAttribute('aRoadMask', tRoad, 1, 'ATTR7');
+        tileGeo.setAttribute('aMeadowDry', tMeadow, 1, 'ATTR8');
+        tileGeo.setAttribute('aRiverWet', tWet, 1, 'ATTR9');
+        meshNode(tileGeo, mat, terrainGroup, {
+          name: `steppe_terrain_${tx}_${tz}`,
+          castShadows: false,
+          receiveShadows: true,
+        });
+      }
+    }
   }
 
   private populateBattlefieldProps(): void {
@@ -1934,6 +2017,11 @@ export class World implements TerrainQuery {
 
     for (const k of this.grassNeeded) {
       const ch = this.grassChunks.get(k);
+      if (ch !== undefined) {
+        // Touch for LRU recency
+        this.grassChunks.delete(k);
+        this.grassChunks.set(k, ch);
+      }
       if (!ch) continue;
       for (let i = 0; i < ch.count && out < cap; i += stride) {
         const so = i * 16, dof = out * instanceStride;
@@ -2003,6 +2091,14 @@ export class World implements TerrainQuery {
       const cx = Math.floor(k / 512) - 256;
       const cz = (k % 512) - 256;
       this.grassChunks.set(k, this.computeGrassChunk(cx, cz));
+      if (this.grassChunks.size > World.GRASS_CACHE_MAX) {
+        for (const oldKey of this.grassChunks.keys()) {
+          if (!this.grassNeeded.has(oldKey)) {
+            this.grassChunks.delete(oldKey);
+            break;
+          }
+        }
+      }
       this.grassDirty = true;
     }
 
@@ -2371,7 +2467,7 @@ export class World implements TerrainQuery {
       fp.angVel += 4.2 * dt;
       const step = Math.min(fp.angVel * dt, fp.maxAngle - fp.angle);
       fp.angle += step;
-      fp.mesh.setRotation(quatFromAxisAngle(new Quat(), fp.axis, step).mul(fp.mesh.getRotation()));
+      fp.mesh.setRotation(quatFromAxisAngle(this._fallQuat, fp.axis, step).mul(fp.mesh.getRotation()));
       const position = fp.mesh.getLocalPosition();
       fp.mesh.setLocalPosition(position.x, position.y - fp.sinkY * (step / fp.maxAngle), position.z);
       if (fp.collapse) {
@@ -2382,13 +2478,17 @@ export class World implements TerrainQuery {
         for (const { mesh, local } of fp.batch.parts) {
           this.propInstanceMatrix.mul2(fp.mesh.getWorldTransform(), local);
           mesh.setMatrixAt(fp.batch.index, this.propInstanceMatrix);
-          mesh.update();
+          this.dirtyPropBatches.add(mesh);
         }
       }
       if (fp.angle >= fp.maxAngle - 0.001) {
         if (fp.collapse) this.scatterRubble(fp.obstacle);
         this.fallingProps.splice(i, 1);
       }
+    }
+    if (this.dirtyPropBatches.size > 0) {
+      for (const mesh of this.dirtyPropBatches) mesh.update();
+      this.dirtyPropBatches.clear();
     }
   }
 

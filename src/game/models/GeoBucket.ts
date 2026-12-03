@@ -8,7 +8,7 @@ export class GeoBucket {
   private readonly buckets = new Map<Material, Geo[]>();
 
   put(m: Material, source: Geo, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1): void {
-    const geo = source.toFlat();
+    const geo = source.clone();
     if (x || y || z || rx || ry || rz || sx !== 1 || sy !== 1 || sz !== 1) {
       geo.applyMatrix(composeMat(new Mat4(), new Vec3(x, y, z), quatFromEuler(new Quat(), rx, ry, rz), new Vec3(sx, sy, sz)));
     }

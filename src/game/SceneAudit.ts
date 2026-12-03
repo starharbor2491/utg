@@ -100,8 +100,4 @@ function auditMesh(mi: MeshInstance, issues: AuditIssue[]): void {
   }
 }
 
-/** Used by devtools when checking a whole scene rather than one rig. */
-export function auditScene(root: Entity, opts: AuditOptions = {}): AuditIssue[] {
-  meshInstancesIn(root);
-  return auditThreeObject(root, opts);
-}
+

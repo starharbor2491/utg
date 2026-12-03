@@ -28,7 +28,7 @@ import {
 import { setVisible, worldBounds } from './game/engine/scene';
 import type { InstancedMesh } from './game/engine/instancing';
 
-import { instantiateTankRig, loadAllGameAssets } from './game/AssetLoader';
+import { disposeRig, instantiateTankRig, loadAllGameAssets } from './game/AssetLoader';
 import { World } from './game/World';
 import { Tank, TANK_STATS } from './game/Tank';
 import { EffectsManager } from './game/Effects';
@@ -61,8 +61,6 @@ interface UnitMarkerDOM {
   el: HTMLDivElement;
   codeEl: HTMLSpanElement;
   distEl: HTMLSpanElement;
-  barFillEl: HTMLDivElement;
-  barTrackEl: HTMLDivElement;
   isAlly: boolean;
   losTimer: number;
   losBlocked: boolean;
@@ -110,26 +108,49 @@ const CREW_PIP_ORDER: readonly { id: string; letter: 'D' | 'G' | 'C' | 'L' }[] =
   { id: 'loader', letter: 'L' },
 ];
 
-function buildPartsTelemetry(t: Tank): { id: string; state: 'ok' | 'damaged' | 'destroyed'; repairSec: number }[] {
+type PartTelemetryItem = { id: string; state: 'ok' | 'damaged' | 'destroyed'; repairSec: number };
+type CrewPipItem = { role: 'D' | 'G' | 'C' | 'L'; state: 'ok' | 'wounded' | 'out' };
+
+function fillPartsTelemetry(t: Tank, pool: PartTelemetryItem[], out: PartTelemetryItem[]): PartTelemetryItem[] {
   const wheeled = t.modules.has('wheels_left');
-  const out: { id: string; state: 'ok' | 'damaged' | 'destroyed'; repairSec: number }[] = [];
-  for (const p of PARTS_ORDER) {
+  let n = 0;
+  for (let i = 0; i < PARTS_ORDER.length; i++) {
+    const p = PARTS_ORDER[i];
     if (p.id.startsWith('track_') && wheeled) continue;
     if (p.id.startsWith('wheels_') && !wheeled) continue;
     const st = t.moduleHealth(p.id as never);
     if (!st) continue;
-    out.push({ id: p.id, state: st, repairSec: t.moduleRepairRemaining(p.id as never) });
+    let item = pool[n];
+    if (!item) {
+      item = { id: p.id, state: st, repairSec: 0 };
+      pool[n] = item;
+    }
+    item.id = p.id;
+    item.state = st;
+    item.repairSec = t.moduleRepairRemaining(p.id as never);
+    out[n++] = item;
   }
+  out.length = n;
   return out;
 }
 
-function buildCrewPipsTelemetry(t: Tank): { role: 'D' | 'G' | 'C' | 'L'; state: 'ok' | 'wounded' | 'out' }[] {
-  const out: { role: 'D' | 'G' | 'C' | 'L'; state: 'ok' | 'wounded' | 'out' }[] = [];
-  for (const c of CREW_PIP_ORDER) {
+function fillCrewPipsTelemetry(t: Tank, pool: CrewPipItem[], out: CrewPipItem[]): CrewPipItem[] {
+  let n = 0;
+  for (let i = 0; i < CREW_PIP_ORDER.length; i++) {
+    const c = CREW_PIP_ORDER[i];
     const st = t.moduleHealth(c.id as never);
     if (!st) continue;
-    out.push({ role: c.letter, state: st === 'ok' ? 'ok' : st === 'damaged' ? 'wounded' : 'out' });
+    const mapped = st === 'ok' ? 'ok' : st === 'damaged' ? 'wounded' : 'out';
+    let item = pool[n];
+    if (!item) {
+      item = { role: c.letter, state: mapped };
+      pool[n] = item;
+    }
+    item.role = c.letter;
+    item.state = mapped;
+    out[n++] = item;
   }
+  out.length = n;
   return out;
 }
 
@@ -160,18 +181,12 @@ function buildUnitMarker(isAlly: boolean, callsign: string, cls: VehicleClass): 
   distEl.className = 'fcs-um-dist';
   topRow.append(codeEl, distEl);
 
-  const barTrackEl = document.createElement('div');
-  barTrackEl.className = 'fcs-um-bar';
-  const barFillEl = document.createElement('div');
-  barFillEl.className = 'fcs-um-bar-fill';
-  barTrackEl.appendChild(barFillEl);
-
   const diamond = document.createElement('div');
   diamond.className = 'fcs-um-diamond';
 
   el.dataset.unitMarker = isAlly ? 'ally' : 'enemy';
-  el.append(topRow, barTrackEl, diamond);
-  return { el, codeEl, distEl, barFillEl, barTrackEl, isAlly,
+  el.append(topRow, diamond);
+  return { el, codeEl, distEl, isAlly,
     losTimer: Math.random() * 0.2,
     losBlocked: false,};
 }
@@ -192,10 +207,13 @@ async function bootstrap(): Promise<void> {
   app.scene.exposure = 1.05;
   const getOptimalDpr = () => Math.min(window.devicePixelRatio || 1, 1.35);
   let sunLight: Entity | null = null;
+  const seenLayers = new Set<unknown>();
   const sceneTriangleEstimate = (): number => {
     let triangles = 0;
+    seenLayers.clear();
     for (const layer of app.scene.layers.layerList) {
-      if (!layer.enabled) continue;
+      if (!layer.enabled || seenLayers.has(layer)) continue;
+      seenLayers.add(layer);
       for (const mi of layer.meshInstances) {
         if (!mi.visible || !mi.mesh) continue;
         triangles += (mi.mesh.primitive[0]?.count ?? 0) / 3 * Math.max(1, mi.instancingCount);
@@ -633,7 +651,50 @@ async function bootstrap(): Promise<void> {
   const benchWorld = world as unknown as BenchWorld;
 
   const hitchLog: { t: number; ms: number; tags: string; rc: number }[] = [];
-  const frameTimes: number[] = [];
+  const FRAME_TIME_CAP = 900;
+  const frameTimeBuf = new Float64Array(FRAME_TIME_CAP);
+  let frameTimeHead = 0;
+  let frameTimeCount = 0;
+  const getFrameTimesChrono = (): number[] => {
+    const out = new Array<number>(frameTimeCount);
+    const start = frameTimeCount === FRAME_TIME_CAP ? frameTimeHead : 0;
+    for (let i = 0; i < frameTimeCount; i++) {
+      out[i] = frameTimeBuf[(start + i) % FRAME_TIME_CAP];
+    }
+    return out;
+  };
+  const partsPool: PartTelemetryItem[] = [];
+  const partsActive: PartTelemetryItem[] = [];
+  const crewPipsPool: CrewPipItem[] = [];
+  const crewPipsActive: CrewPipItem[] = [];
+  const reusableTurretLock: NonNullable<HUDTelemetry['turretLock']> = {
+    targetId: '', label: '', screenX: 0, screenY: 0, leadScreenX: 0, leadScreenY: 0,
+    onScreen: false, leadOnScreen: false, rangeMeters: 0,
+  };
+  const reusableLockOn: NonNullable<HUDTelemetry['lockOn']> = {
+    targetId: '', progress: 0, locked: false, screenX: 0, screenY: 0, onScreen: true, rangeMeters: 0,
+  };
+  const reusableTelemetry: HUDTelemetry = {
+    vehicleClass: 'normal', activeShellIndex: 0, shell0Code: '', shell1Code: '',
+    hasMainCannon: true, hasCoaxMG: true, infiniteMG: false,
+    crewAlive: 4, crewTotal: 4, parts: partsActive, crewPips: crewPipsActive,
+    onFire: false, fireExtSec: 0, hitResultText: '', hitResultIntensity: 0,
+    deathReason: null, baseHealing: false, awaitingRespawnDeploy: false,
+    selectedRespawnClass: 'normal', alive: true, respawnRemaining: 0,
+    speedKmh: 0, gearLabel: 'F', throttle: 0, hullYaw: 0, turretWorldYaw: 0,
+    cameraYaw: 0, cameraFovRad: 1, cannonReloadProgress: 1, cannonCooldownSec: 0,
+    rocketsLeft: 0, flaresLeft: 0, flaresMax: 0, flareCooldownSec: 0,
+    missileWarning: false, selfDestructProgress: 0, shellSpeedMs: 0,
+    mgHeat: 0, mgOverheated: false, commanderAim: commanderAimScreen, gunnerBore: gunnerBoreScreen,
+    kills: 0, deaths: 0, activeEnemies: 0, score: match.score, playerTeam: 'blue', fps: 60,
+    hitMarker: { kind: 'none', intensity: 0 },
+    incomingDamageArc: { fromWorldYaw: 0, intensity: 0 },
+    feedMessages: match.feed, pointerLocked: false, freeLooking: false, sniperZoom: false,
+    minimap: {
+      playerX: 0, playerZ: 0, worldHalfSize: world.worldHalfSize,
+      units: minimapUnits, obstacles: minimapObstacles, rivers: radarRivers, mounds: radarMounds,
+    },
+  };
   let xrayFlashCount = 0;
 
   const tankCallbacks = {
@@ -801,8 +862,33 @@ async function bootstrap(): Promise<void> {
   leaveRoomFn = () => {
     room?.close();
     room = null;
-    if (duelRoster) location.reload();
-    else hud.setRoomStatus('idle');
+    if (duelRoster) {
+      duelActive = false;
+      duelRoster = false;
+      duelBattle = false;
+      remoteInput = null;
+      remoteAt = 0;
+      remoteClass = null;
+      wirePitch = wireRoll = wireDx = wireDy = wireEdges = 0;
+      wireSlot = -1;
+      wireShot = false;
+      snapshotTimer = guestSendTimer = 0;
+      pendingMenuSelfDestruct = pendingGuestFlare = pendingGuestSD = false;
+      ballistics.visualOnly = false;
+      droneManager.reset();
+      droneManager.localTeam = 'blue';
+      droneManager.botLaunchesEnabled = true;
+      botAI.reset();
+      match.exitDuel();
+      rebuildBotTracking();
+      kills = deaths = 0;
+      controller.setEngaged(false);
+      controller.setInputEnabled(true);
+      document.exitPointerLock?.();
+      hud.resetToStart();
+    } else {
+      hud.setRoomStatus('idle');
+    }
   };
   window.addEventListener('pagehide', () => room?.close());
   let shadowTickToggle = 0;
@@ -1172,8 +1258,9 @@ async function bootstrap(): Promise<void> {
       raycasts: world.raycastCount,
     };
     const frameStart = performance.now();
-    frameTimes.push(now);
-    if (frameTimes.length > 900) frameTimes.splice(0, frameTimes.length - 900);
+    frameTimeBuf[frameTimeHead] = now;
+    frameTimeHead = (frameTimeHead + 1) % FRAME_TIME_CAP;
+    if (frameTimeCount < FRAME_TIME_CAP) frameTimeCount++;
 
     const respawnChooserOpen = !match.human.alive && !controller.droneMode && !duelRoster && isDeployed;
     if (respawnChooserOpen && !wasRespawnChooserOpen) {
@@ -1202,18 +1289,23 @@ async function bootstrap(): Promise<void> {
       playerTank.getMuzzleWorld(_muzzlePos, _muzzleDir);
     }
     const activeShell = playerTank.activeShell;
-    const rangeMeters = predictBarrelImpact(
-      _muzzlePos,
-      _muzzleDir,
-      activeShell.muzzleSpeed,
-      world,
-      allTanks,
-      playerTank,
-      _boreImpactWorld,
-      activeShell
-    );
-    projectWorldToScreen(_boreImpactWorld, camera, vw, vh, gunnerBoreScreen, _projScratch);
-    gunnerBoreScreen.rangeMeters = rangeMeters;
+    if (isDeployed || cameraOverrideActive) {
+      const rangeMeters = predictBarrelImpact(
+        _muzzlePos,
+        _muzzleDir,
+        activeShell.muzzleSpeed,
+        world,
+        allTanks,
+        playerTank,
+        _boreImpactWorld,
+        activeShell
+      );
+      projectWorldToScreen(_boreImpactWorld, camera, vw, vh, gunnerBoreScreen, _projScratch);
+      gunnerBoreScreen.rangeMeters = rangeMeters;
+    } else {
+      gunnerBoreScreen.visible = false;
+      gunnerBoreScreen.onTarget = false;
+    }
     // Project Tank Turret FCS target lock-on ([T]) box & predicted lead diamond
     let turretLockTelemetry: HUDTelemetry['turretLock'];
     const tLock = controller.turretLockTarget;
@@ -1234,26 +1326,27 @@ async function bootstrap(): Promise<void> {
         turretLeadScreen.x <= vw + tMargin &&
         turretLeadScreen.y >= -tMargin &&
         turretLeadScreen.y <= vh + tMargin;
-      turretLockTelemetry = {
-        targetId: tLock.id,
-        label: tLock.stats.displayName,
-        screenX: turretLockScreen.x,
-        screenY: turretLockScreen.y,
-        leadScreenX: turretLeadScreen.x,
-        leadScreenY: turretLeadScreen.y,
-        onScreen,
-        leadOnScreen,
-        rangeMeters: playerTank.position.distance(tLock.position),
-      };
+      reusableTurretLock.targetId = tLock.id;
+      reusableTurretLock.label = tLock.stats.displayName;
+      reusableTurretLock.screenX = turretLockScreen.x;
+      reusableTurretLock.screenY = turretLockScreen.y;
+      reusableTurretLock.leadScreenX = turretLeadScreen.x;
+      reusableTurretLock.leadScreenY = turretLeadScreen.y;
+      reusableTurretLock.onScreen = onScreen;
+      reusableTurretLock.leadOnScreen = leadOnScreen;
+      reusableTurretLock.rangeMeters = playerTank.position.distance(tLock.position);
+      turretLockTelemetry = reusableTurretLock;
     }
 
-    const aimRefX = turretLockTelemetry?.leadOnScreen ? turretLockTelemetry.leadScreenX : commanderAimScreen.x;
-    const aimRefY = turretLockTelemetry?.leadOnScreen ? turretLockTelemetry.leadScreenY : commanderAimScreen.y;
-    const reticlePixelGap = Math.hypot(
-      gunnerBoreScreen.x - aimRefX,
-      gunnerBoreScreen.y - aimRefY
-    );
-    gunnerBoreScreen.onTarget = reticlePixelGap < 18 && playerTank.cannonCooldown <= 0.01;
+    if (isDeployed || cameraOverrideActive) {
+      const aimRefX = turretLockTelemetry?.leadOnScreen ? turretLockTelemetry.leadScreenX : commanderAimScreen.x;
+      const aimRefY = turretLockTelemetry?.leadOnScreen ? turretLockTelemetry.leadScreenY : commanderAimScreen.y;
+      const reticlePixelGap = Math.hypot(
+        gunnerBoreScreen.x - aimRefX,
+        gunnerBoreScreen.y - aimRefY
+      );
+      gunnerBoreScreen.onTarget = reticlePixelGap < 18 && playerTank.cannonCooldown <= 0.01;
+    }
 
     // Project the seeker box. The seeker itself tracks the aim ray, not the render camera.
     let lockOnTelemetry: HUDTelemetry['lockOn'];
@@ -1270,15 +1363,14 @@ async function bootstrap(): Promise<void> {
         lockTargetScreen.y < -margin ||
         lockTargetScreen.y > vh + margin;
       if (!offScreen) {
-        lockOnTelemetry = {
-          targetId: lt.id,
-          progress: seeker.progress,
-          locked: seeker.locked,
-          screenX: lockTargetScreen.x,
-          screenY: lockTargetScreen.y,
-          onScreen: true,
-          rangeMeters: playerTank.position.distance(lt.position),
-        };
+        reusableLockOn.targetId = lt.id;
+        reusableLockOn.progress = seeker.progress;
+        reusableLockOn.locked = seeker.locked;
+        reusableLockOn.screenX = lockTargetScreen.x;
+        reusableLockOn.screenY = lockTargetScreen.y;
+        reusableLockOn.onScreen = true;
+        reusableLockOn.rangeMeters = playerTank.position.distance(lt.position);
+        lockOnTelemetry = reusableLockOn;
       }
     }
     if (lockOnTelemetry?.locked) {
@@ -1294,90 +1386,74 @@ async function bootstrap(): Promise<void> {
     const reloadProg =
       1 - clamp(playerTank.cannonCooldown / playerTank.cannonReloadDuration, 0, 1);
 
-    const telemetry: HUDTelemetry = {
-      vehicleClass: playerTank.stats.vehicleClass,
-      activeShellIndex: playerTank.selectedShellIndex,
-      shell0Code: playerTank.stats.shells[0].shortCode,
-      shell1Code: playerTank.stats.shells[1].shortCode,
-      fpv: droneManager.fpvTelemetry() ?? undefined,
-      fpvSlotStatus:
-        playerTank.stats.vehicleClass === 'support'
-          ? droneManager.slotStatus(playerTank).text
-          : undefined,
-      hasMainCannon: playerTank.stats.hasMainCannon,
-      hasCoaxMG: playerTank.stats.hasCoaxMG,
-      infiniteMG: playerTank.stats.infiniteMG,
-      crewAlive: playerTank.crewAlive,
-      crewTotal: playerTank.crewTotal,
-      parts: buildPartsTelemetry(playerTank),
-      crewPips: buildCrewPipsTelemetry(playerTank),
-      onFire: playerTank.isBurning,
-      fireExtSec: playerTank.fireExtinguisherIn,
-      hitResultText,
-      hitResultIntensity: clamp(hitResultTimer / 1.2, 0, 1),
-      deathReason: playerTank.alive ? null : playerTank.lastKillReason,
-      baseHealing: playerTank.inBaseHealing,
-      awaitingRespawnDeploy: match.humanRespawnReady,
-      selectedRespawnClass: match.selectedHumanClass,
-      alive: playerTank.alive,
-      respawnRemaining: playerTank.respawnTimer,
-      speedKmh: playerTank.speed * 3.6,
-      altitudeM: playerTank.stats.drive === 'air'
-        ? Math.max(0, playerTank.position.y - world.getHeightAt(playerTank.position.x, playerTank.position.z))
-        : undefined,
-      highAlphaActive: playerTank.highAlphaActive,
-      gearLabel: 'F',
-      throttle: playerTank.stats.drive === 'air' ? playerTank.flightThrottle : lastPlayerThrottle,
-      hullYaw: playerTank.hullYaw,
-      turretWorldYaw: playerTank.turretWorldYaw,
-      cameraYaw: controller.droneMode
-        ? Math.atan2(-camera.getWorldTransform().data[8], -camera.getWorldTransform().data[10])
-        : controller.cameraYaw,
-      cameraFovRad: degToRad(camera.camera!.fov),
-      cannonReloadProgress: reloadProg,
-      cannonCooldownSec: playerTank.cannonCooldown,
-      rocketsLeft: playerTank.rocketsLeft,
-      salvoSize: playerTank.stats.salvoSize,
-      flaresLeft: playerTank.flaresLeft,
-      flaresMax: playerTank.stats.flareCapacity ?? 0,
-      flareCooldownSec: playerTank.flareCooldown,
-      missileWarning: ballistics.hasIncomingGuidedMissile(playerTank),
-      selfDestructProgress: controller.selfDestructProgress,
-      shellSpeedMs: activeShell.muzzleSpeed,
-      mgHeat: playerTank.mgHeat,
-      mgOverheated: playerTank.mgOverheated,
-      commanderAim: commanderAimScreen,
-      gunnerBore: gunnerBoreScreen,
-      lockOn: lockOnTelemetry,
-      turretLock: turretLockTelemetry,
-      kills,
-      deaths,
-      activeEnemies: activeEnemyCount,
-      score: match.score,
-      playerTeam: playerTank.team,
-      fps: Math.round(fpsSmooth),
-      hitMarker: {
-        kind: hitMarkerKind,
-        intensity: clamp(hitMarkerTimer * 2.2, 0, 1),
-      },
-      incomingDamageArc: {
-        fromWorldYaw: incomingDamageYaw,
-        intensity: clamp(incomingDamageTimer, 0, 1),
-      },
-      feedMessages: match.feed,
-      pointerLocked: isDeployed,
-      freeLooking: controller.freeLooking,
-      sniperZoom: controller.sniperZoom,
-      minimap: {
-        playerX: (() => { const pd = droneManager.playerDrone; return pd ? pd.pos.x : playerTank.position.x; })(),
-        playerZ: (() => { const pd = droneManager.playerDrone; return pd ? pd.pos.z : playerTank.position.z; })(),
-        worldHalfSize: world.worldHalfSize,
-        units: minimapUnits,
-        obstacles: minimapObstacles,
-        rivers: radarRivers,
-        mounds: radarMounds,
-      },
-    };
+    const telemetry = reusableTelemetry;
+    telemetry.vehicleClass = playerTank.stats.vehicleClass;
+    telemetry.activeShellIndex = playerTank.selectedShellIndex;
+    telemetry.shell0Code = playerTank.stats.shells[0].shortCode;
+    telemetry.shell1Code = playerTank.stats.shells[1].shortCode;
+    telemetry.fpv = droneManager.fpvTelemetry() ?? undefined;
+    telemetry.fpvSlotStatus =
+      playerTank.stats.vehicleClass === 'support'
+        ? droneManager.slotStatus(playerTank).text
+        : undefined;
+    telemetry.hasMainCannon = playerTank.stats.hasMainCannon;
+    telemetry.hasCoaxMG = playerTank.stats.hasCoaxMG;
+    telemetry.infiniteMG = playerTank.stats.infiniteMG;
+    telemetry.crewAlive = playerTank.crewAlive;
+    telemetry.crewTotal = playerTank.crewTotal;
+    telemetry.parts = fillPartsTelemetry(playerTank, partsPool, partsActive);
+    telemetry.crewPips = fillCrewPipsTelemetry(playerTank, crewPipsPool, crewPipsActive);
+    telemetry.onFire = playerTank.isBurning;
+    telemetry.fireExtSec = playerTank.fireExtinguisherIn;
+    telemetry.hitResultText = hitResultText;
+    telemetry.hitResultIntensity = clamp(hitResultTimer / 1.2, 0, 1);
+    telemetry.deathReason = playerTank.alive ? null : playerTank.lastKillReason;
+    telemetry.baseHealing = playerTank.inBaseHealing;
+    telemetry.awaitingRespawnDeploy = match.humanRespawnReady;
+    telemetry.selectedRespawnClass = match.selectedHumanClass;
+    telemetry.alive = playerTank.alive;
+    telemetry.respawnRemaining = playerTank.respawnTimer;
+    telemetry.speedKmh = playerTank.speed * 3.6;
+    telemetry.altitudeM = playerTank.stats.drive === 'air'
+      ? Math.max(0, playerTank.position.y - world.getHeightAt(playerTank.position.x, playerTank.position.z))
+      : undefined;
+    telemetry.highAlphaActive = playerTank.highAlphaActive;
+    telemetry.throttle = playerTank.stats.drive === 'air' ? playerTank.flightThrottle : lastPlayerThrottle;
+    telemetry.hullYaw = playerTank.hullYaw;
+    telemetry.turretWorldYaw = playerTank.turretWorldYaw;
+    telemetry.cameraYaw = controller.droneMode
+      ? Math.atan2(-camera.getWorldTransform().data[8], -camera.getWorldTransform().data[10])
+      : controller.cameraYaw;
+    telemetry.cameraFovRad = degToRad(camera.camera!.fov);
+    telemetry.cannonReloadProgress = reloadProg;
+    telemetry.cannonCooldownSec = playerTank.cannonCooldown;
+    telemetry.rocketsLeft = playerTank.rocketsLeft;
+    telemetry.salvoSize = playerTank.stats.salvoSize;
+    telemetry.flaresLeft = playerTank.flaresLeft;
+    telemetry.flaresMax = playerTank.stats.flareCapacity ?? 0;
+    telemetry.flareCooldownSec = playerTank.flareCooldown;
+    telemetry.missileWarning = ballistics.hasIncomingGuidedMissile(playerTank);
+    telemetry.selfDestructProgress = controller.selfDestructProgress;
+    telemetry.shellSpeedMs = activeShell.muzzleSpeed;
+    telemetry.mgHeat = playerTank.mgHeat;
+    telemetry.mgOverheated = playerTank.mgOverheated;
+    telemetry.lockOn = lockOnTelemetry;
+    telemetry.turretLock = turretLockTelemetry;
+    telemetry.kills = kills;
+    telemetry.deaths = deaths;
+    telemetry.activeEnemies = activeEnemyCount;
+    telemetry.playerTeam = playerTank.team;
+    telemetry.fps = Math.round(fpsSmooth);
+    telemetry.hitMarker.kind = hitMarkerKind;
+    telemetry.hitMarker.intensity = clamp(hitMarkerTimer * 2.2, 0, 1);
+    telemetry.incomingDamageArc.fromWorldYaw = incomingDamageYaw;
+    telemetry.incomingDamageArc.intensity = clamp(incomingDamageTimer, 0, 1);
+    telemetry.pointerLocked = isDeployed;
+    telemetry.freeLooking = controller.freeLooking;
+    telemetry.sniperZoom = controller.sniperZoom;
+    const pd = droneManager.playerDrone;
+    telemetry.minimap.playerX = pd ? pd.pos.x : playerTank.position.x;
+    telemetry.minimap.playerZ = pd ? pd.pos.z : playerTank.position.z;
 
     if (!cameraOverrideActive) {
       markerLayer.classList.toggle('is-fpv', controller.droneMode);
@@ -1501,8 +1577,14 @@ async function bootstrap(): Promise<void> {
     }
   };
 
-  // Expose QA & GPU render-stats telemetry for programmatic verification
-  (window as unknown as Record<string, unknown>).__tankQA = {
+  // Expose QA & GPU render-stats telemetry in dev/local/explicit ?qa=1 environments only
+  const qaEnabled =
+    Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV) ||
+    location.hostname === '127.0.0.1' ||
+    location.hostname === 'localhost' ||
+    location.protocol === 'file:' ||
+    location.search.includes('qa=1');
+  if (qaEnabled) (window as unknown as Record<string, unknown>).__tankQA = {
     getAssetsForTest: () => assets,
     engageForTest: () => {
       forceHideBriefing = true;
@@ -1645,7 +1727,7 @@ async function bootstrap(): Promise<void> {
     /** Program cache keys for shader-growth diffing (dev tooling). */
     getProgramKeys: () => Array.from({ length: renderer.info.programs.length }, (_, i) => `playcanvas_shader_${i}`),
     /** Timestamps (ms) of executed ticks — deltas give true rendered-frame pacing. */
-    getFrameTimes: () => frameTimes.slice(),
+    getFrameTimes: () => getFrameTimesChrono(),
     /** Mesh counts per rig region for all 5 classes x 2 teams (dev tooling). */
     getRigMeshCounts: () => {
       const out: Record<string, { total: number; hull: number; turret: number; gun: number; wheels: number; physical: number; glass: number }> = {};
@@ -1680,6 +1762,7 @@ async function bootstrap(): Promise<void> {
             }
           });
           out[`${cls}_${team}`] = counts;
+          disposeRig(rig);
         }
       }
       return out;
@@ -2442,6 +2525,7 @@ async function bootstrap(): Promise<void> {
           checkConnectivity: true,
           checkInterpenetration: false,
         });
+        tempTank.dispose();
       }
       return results;
     },

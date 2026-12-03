@@ -55,8 +55,15 @@ export function meshInstanceOf(node: GraphNode): MeshInstance | null {
   return (node as Entity).render?.meshInstances?.[0] ?? null;
 }
 
-export function isMeshNode(node: GraphNode): boolean {
-  return !!meshInstanceOf(node);
+const sharedMeshes = new WeakSet<Mesh>();
+
+/** Marks a GPU Mesh as shared (GLB template or cached procedural Geo) so per-rig disposal won't destroy it. */
+export function markSharedMesh(mesh: Mesh): void {
+  sharedMeshes.add(mesh);
+}
+
+export function isSharedMesh(mesh: Mesh): boolean {
+  return sharedMeshes.has(mesh);
 }
 
 /** All MeshInstances in a subtree (enabled or not). */
@@ -66,11 +73,6 @@ export function meshInstancesIn(root: GraphNode, out: MeshInstance[] = []): Mesh
     if (mis) for (const mi of mis) out.push(mi);
   });
   return out;
-}
-
-export function setMaterial(node: GraphNode, material: Material): void {
-  const mi = meshInstanceOf(node);
-  if (mi) mi.material = material;
 }
 
 export function setCastShadows(root: GraphNode, cast: boolean, recursive = true): void {

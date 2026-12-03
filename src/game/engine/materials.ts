@@ -339,7 +339,13 @@ export function applyRealisticArmorShader(
   });
 }
 
-/** Uniforms read by hook code. Values are raw: convert sRGB colours with Color#linear(). */
-export function setUniform(m: StandardMaterial, name: string, value: number | number[] | Float32Array): void {
-  m.setParameter(name, value);
+const sharedMaterials = new WeakSet<object>();
+
+/** Marks a material as shared across instances so per-rig disposal will not destroy it. */
+export function markSharedMaterial(m: object): void {
+  sharedMaterials.add(m);
+}
+
+export function isSharedMaterial(m: object): boolean {
+  return sharedMaterials.has(m);
 }

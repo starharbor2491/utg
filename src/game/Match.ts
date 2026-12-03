@@ -91,9 +91,10 @@ export class Match {
     if (this.duelVehicles) return;
     this.teamSize = size;
     this.humanRespawnReady = false;
-    // Remove existing bots (keep human at tanks[0])
+    // Dispose existing bots (keep human at tanks[0])
     for (let i = 1; i < this.tanks.length; i++) {
       this.scene.removeChild(this.tanks[i].root);
+      this.tanks[i].dispose();
     }
     this.tanks.length = 1;
     this.score.blue = this.score.red = 0;
@@ -120,7 +121,21 @@ export class Match {
   }
 
   public beginDuel(localTeam: Team): void {
-    for (const tank of this.tanks) this.scene.removeChild(tank.root);
+    const humanSet = new Set<Tank>(Object.values(this.humanVehicles));
+    if (this.duelVehicles) {
+      for (const map of this.duelVehicles) {
+        for (const t of map.values()) {
+          if (!humanSet.has(t)) {
+            this.scene.removeChild(t.root);
+            t.dispose();
+          }
+        }
+      }
+    }
+    for (const tank of this.tanks) {
+      this.scene.removeChild(tank.root);
+      if (!humanSet.has(tank)) tank.dispose();
+    }
     this.tanks.length = 0;
     this.score.blue = this.score.red = 0;
     this.feed.length = 0;
@@ -128,6 +143,43 @@ export class Match {
     this.duelVehicles = [new Map(), new Map()];
     this.mountDuelVehicle(0, this.humanClass, localTeam);
     this.mountDuelVehicle(1, 'normal', localTeam === 'blue' ? 'red' : 'blue');
+  }
+
+  /** Tears down duel vehicles cleanly and restores free-play roster without reloading the page. */
+  public exitDuel(): void {
+    const disposed = new Set<Tank>(Object.values(this.humanVehicles));
+    if (this.duelVehicles) {
+      for (const map of this.duelVehicles) {
+        for (const t of map.values()) {
+          this.scene.removeChild(t.root);
+          if (!disposed.has(t)) {
+            t.dispose();
+            disposed.add(t);
+          }
+        }
+      }
+      this.duelVehicles = null;
+    }
+    for (const tank of this.tanks) {
+      this.scene.removeChild(tank.root);
+      if (!disposed.has(tank)) {
+        tank.dispose();
+        disposed.add(tank);
+      }
+    }
+    this.duelPending = [null, null];
+    this.tanks.length = 0;
+    this.score.blue = this.score.red = 0;
+    this.feed.length = 0;
+    this.humanRespawnReady = false;
+    this.pendingClass = null;
+
+    const human = this.humanVehicles[this.humanClass];
+    const pose = this._spawnPose('blue', this.humanClass, null);
+    human.respawnAt(pose.pos, pose.yaw);
+    this.scene.addChild(human.root);
+    this.tanks.push(human);
+    this._spawnFreePlayBots(this.teamSize);
   }
 
   public mountDuelVehicle(index: 0 | 1, cls: VehicleClass, team = this.tanks[index].team, pos?: Vec3, yaw?: number): Tank {
@@ -345,6 +397,7 @@ export class Match {
       if (nextCls !== tank.stats.vehicleClass) {
         const pose = this._spawnPose(tank.team, nextCls, null);
         this.scene.removeChild(tank.root);
+        tank.dispose();
         const nextBot = new Tank(tank.id, tank.team, nextCls, this.assets, pose.pos, pose.yaw, false, tank.callsign);
         this.scene.addChild(nextBot.root);
         this.tanks[idx] = nextBot;

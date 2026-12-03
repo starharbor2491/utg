@@ -69,6 +69,8 @@ export interface TerrainQuery {
   getNormalAt(x: number, z: number, out?: Vec3): Vec3;
   getRoadFactorAt(x: number, z: number): number;
   getObstacles(): readonly ObstacleCollider[];
+  /** Spatial-hash circle query; appends non-destroyed candidate obstacles into `out` and returns the count. */
+  queryObstaclesCircle?(x: number, z: number, radius: number, out: ObstacleCollider[]): number;
   damageObstacle(obstacle: ObstacleCollider, amount: number, dirX?: number, dirZ?: number): boolean;
   blastObstacles(x: number, y: number, z: number, radius: number, amount: number): void;
   raycastWorld(origin: Vec3, dir: Vec3, maxDist: number): WorldRayHit | null;

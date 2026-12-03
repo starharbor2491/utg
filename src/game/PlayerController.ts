@@ -25,18 +25,12 @@ function wrapAnglePi(a: number): number {
   return r - Math.PI;
 }
 
-export interface PlayerControllerOptions {
-  onCycleQuality?: () => void;
-}
-
 export class PlayerController {
   private readonly camera: Entity;
   private readonly canvas: HTMLElement;
-  public onCycleQuality?: () => void;
 
   private readonly keysDown = new Set<string>();
   private mouseLeftDown = false;
-  private mouseRightDown = false;
   /** F5b: while a player FPV drone is airborne the mouse drives the drone,
    *  the vehicle brakes, and the camera sits at the drone. */
   public droneMode = false;
@@ -140,18 +134,9 @@ export class PlayerController {
   private readonly _onPointerLockError: () => void;
   private readonly _onWindowBlur: () => void;
 
-  constructor(
-    camera: Entity,
-    canvas: HTMLElement,
-    onCycleQualityOrOpts?: (() => void) | PlayerControllerOptions
-  ) {
+  constructor(camera: Entity, canvas: HTMLElement) {
     this.camera = camera;
     this.canvas = canvas;
-    if (typeof onCycleQualityOrOpts === 'function') {
-      this.onCycleQuality = onCycleQualityOrOpts;
-    } else if (onCycleQualityOrOpts?.onCycleQuality) {
-      this.onCycleQuality = onCycleQualityOrOpts.onCycleQuality;
-    }
 
     this._pointerLocked = document.pointerLockElement === this.canvas;
 
@@ -237,7 +222,6 @@ export class PlayerController {
         this._edgeLmb = true;
       } else if (e.button === 2) {
         e.preventDefault();
-        this.mouseRightDown = true;
         if (this.droneMode) {
           this._edgeRmb = true;
         } else {
@@ -257,7 +241,6 @@ export class PlayerController {
       if (e.button === 0) {
         this.mouseLeftDown = false;
       } else if (e.button === 2) {
-        this.mouseRightDown = false;
         // Hybrid hold/tap zoom: if held >= 230ms, releasing RMB exits zoom; quick tap keeps zoom toggled ON
         const heldMs = performance.now() - this.rmbZoomDownTime;
         if (this.rmbTurnedZoomOn && heldMs >= 230) {
@@ -367,7 +350,6 @@ export class PlayerController {
     window.addEventListener('mouseup', this._onMouseUp);
     document.addEventListener('mousemove', this._onMouseMove);
     this.canvas.addEventListener('wheel', this._onWheel, { passive: false });
-    this.canvas.addEventListener('contextmenu', this._onContextMenu);
     window.addEventListener('contextmenu', this._onContextMenu);
     document.addEventListener('pointerlockchange', this._onPointerLockChange);
     document.addEventListener('pointerlockerror', this._onPointerLockError);
@@ -438,7 +420,7 @@ export class PlayerController {
   private clearHeldInput(): void {
     this.keysDown.clear();
     this.flightPitchDelta = this.flightRollDelta = 0;
-    this.mouseLeftDown = this.mouseRightDown = false;
+    this.mouseLeftDown = false;
     this._edgeLmb = this._edgeRmb = false;
     this._droneDX = this._droneDY = 0;
     this.pendingShellSlot = null;
@@ -452,10 +434,6 @@ export class PlayerController {
   public setViewAngles(yaw: number, pitch: number): void {
     this._cameraYaw = wrapAnglePi(yaw);
     this._cameraPitch = this.aircraftControls ? wrapAnglePi(pitch) : clamp(pitch, -0.55, 0.65);
-  }
-
-  public setSniperZoom(enabled: boolean): void {
-    this._sniperZoom = enabled;
   }
 
   public requestLock(): void {
@@ -1068,7 +1046,6 @@ export class PlayerController {
     window.removeEventListener('mouseup', this._onMouseUp);
     document.removeEventListener('mousemove', this._onMouseMove);
     this.canvas.removeEventListener('wheel', this._onWheel);
-    this.canvas.removeEventListener('contextmenu', this._onContextMenu);
     window.removeEventListener('contextmenu', this._onContextMenu);
     document.removeEventListener('pointerlockchange', this._onPointerLockChange);
     document.removeEventListener('pointerlockerror', this._onPointerLockError);

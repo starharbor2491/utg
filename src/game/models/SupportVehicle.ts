@@ -1,11 +1,11 @@
-import type { Entity, Material } from 'playcanvas';
+import type { Entity } from 'playcanvas';
 import { applyRealisticArmorShader } from '../engine/materials';
 import type { InstantiatedTankRig } from '../AssetLoader';
 import { addSixWheels, SIX_WHEEL_BASE } from './SixWheelBase';
 import type { Team } from '../types';
 import { box, CatmullRomCurve3, cylinder, extrude, Geo, roundedBox, Shape, sphere, torus, tube } from '../engine/geometry';
 import { standard } from '../engine/materials';
-import { setLocalEulerRad, Vec2, Vec3 } from '../engine/math';
+import { composeMat, Mat4, Quat, quatFromEuler, setLocalEulerRad, Vec2, Vec3 } from '../engine/math';
 import { group, meshNode, userData } from '../engine/scene';
 import { GeoBucket } from './GeoBucket';
 import { applySurfaceFinish } from './SurfaceFinish';
@@ -23,7 +23,7 @@ const propProfile = new Shape([
 const fpvProp = extrude(propProfile, { depth: 0.003, bevelEnabled: false }).rotateX(Math.PI / 2);
 
 /** FPV quadcopter, nose and camera facing +Z. */
-export function buildFpvDrone(armed = false): Entity {
+export function buildFpvDrone(armed = false, docked = false): Entity {
   const g = group(armed ? 'gun_drone' : 'fpv_drone');
   userData(g).keepMeshChildren = true;
   const frameMat = standard({ color: '#2b2e33', roughness: 0.88, metalness: 0.25 });
@@ -33,70 +33,92 @@ export function buildFpvDrone(armed = false): Entity {
   const accentMat = standard({ color: '#585e40', roughness: 0.7, metalness: 0.2 });
   const lensMat = standard({ color: '#152630', roughness: 0.23, metalness: 0.6 });
   const navMat = (c: string) => standard({ color: '#111111', emissive: c, emissiveIntensity: 2.2 });
-  const mesh = (geo: Geo, mat: Material, x: number, y: number, z: number, parent = g) => {
-    const part = meshNode(geo, mat, parent, { castShadows: false, receiveShadows: true });
-    part.setLocalPosition(x, y, z);
-    return part;
-  };
-  const armGeo = roundedBox(0.245, 0.018, 0.05, 2, 0.007);
+
+  const b = new GeoBucket();
+  const armGeo = roundedBox(0.245, 0.018, 0.05, 1, 0.007);
   for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
-    setLocalEulerRad(mesh(armGeo, frameMat, sx * 0.126, 0.026, sz * 0.125), 0, -sx * sz * Math.PI / 4, 0);
-    mesh(cylinder(0.037, 0.037, 0.018, 10), frameMat, sx * 0.21, 0.026, sz * 0.21);
+    b.put(frameMat, armGeo, sx * 0.126, 0.026, sz * 0.125, 0, -sx * sz * Math.PI / 4, 0);
+    b.cyl(frameMat, 0.037, 0.037, 0.018, 10, sx * 0.21, 0.026, sz * 0.21);
   }
-  mesh(roundedBox(0.144, 0.016, 0.268, 2, 0.006), frameMat, 0, 0.025, 0);
-  mesh(roundedBox(0.127, 0.014, 0.235, 2, 0.006), frameMat, 0, 0.075, -0.004);
-  mesh(roundedBox(0.101, 0.04, 0.137, 2, 0.007), accentMat, 0, 0.102, -0.034);
-  for (const sz of [-1, 1]) mesh(box(0.114, 0.047, 0.013), frameMat, 0, 0.104, -0.035 + 0.041 * sz);
+  b.put(frameMat, roundedBox(0.144, 0.016, 0.268, 1, 0.006), 0, 0.025, 0);
+  b.put(frameMat, roundedBox(0.127, 0.014, 0.235, 1, 0.006), 0, 0.075, -0.004);
+  b.put(accentMat, roundedBox(0.101, 0.04, 0.137, 1, 0.007), 0, 0.102, -0.034);
+  for (const sz of [-1, 1]) b.box(frameMat, 0.114, 0.047, 0.013, 0, 0.104, -0.035 + 0.041 * sz);
   for (const sx of [-1, 1]) {
-    for (const sz of [-1, 1]) mesh(cylinder(0.007, 0.007, 0.058, 6), accentMat, sx * 0.053, 0.052, sz * 0.089);
-    mesh(roundedBox(0.017, 0.068, 0.085, 2, 0.007), frameMat, sx * 0.056, 0.066, 0.13);
+    for (const sz of [-1, 1]) b.cyl(accentMat, 0.007, 0.007, 0.058, 6, sx * 0.053, 0.052, sz * 0.089);
+    b.put(frameMat, roundedBox(0.017, 0.068, 0.085, 1, 0.007), sx * 0.056, 0.066, 0.13);
   }
   if (armed) {
     const pale = standard({ color: '#a6aa96', roughness: 0.68, metalness: 0.27 });
-    mesh(roundedBox(0.24, 0.11, 0.30, 2, 0.03), pale, 0, 0.09, -0.030);
-    mesh(roundedBox(0.15, 0.09, 0.22, 2, 0.02), hardware, 0, -0.037, 0.05);
-    setLocalEulerRad(mesh(cylinder(0.019, 0.025, 0.34, 10), frameMat, 0, -0.06, 0.22), Math.PI / 2, 0, 0);
+    b.put(pale, roundedBox(0.24, 0.11, 0.30, 1, 0.03), 0, 0.09, -0.030);
+    b.put(hardware, roundedBox(0.15, 0.09, 0.22, 1, 0.02), 0, -0.037, 0.05);
+    b.cyl(frameMat, 0.019, 0.025, 0.34, 10, 0, -0.06, 0.22, Math.PI / 2, 0, 0);
     const muzzle = group('drone_muzzle', g);
     muzzle.setLocalPosition(0, -0.06, 0.40);
   } else {
-    setLocalEulerRad(mesh(cylinder(0.039, 0.039, 0.27, 12), accentMat, 0, -0.056, 0.005), Math.PI / 2, 0, 0);
+    b.cyl(accentMat, 0.039, 0.039, 0.27, 12, 0, -0.056, 0.005, Math.PI / 2, 0, 0);
   }
-  mesh(roundedBox(0.092, 0.075, 0.07, 2, 0.008), frameMat, 0, 0.068, 0.134);
-  setLocalEulerRad(mesh(cylinder(0.030, 0.032, 0.027, 20), hardware, 0, 0.068, 0.174), Math.PI / 2, 0, 0);
-  mesh(sphere(0.024, 16, 10), lensMat, 0, 0.068, 0.183).setLocalScale(1, 1, 0.43);
+  b.put(frameMat, roundedBox(0.092, 0.075, 0.07, 1, 0.008), 0, 0.068, 0.134);
+  b.cyl(hardware, 0.030, 0.032, 0.027, 14, 0, 0.068, 0.174, Math.PI / 2, 0, 0);
+  b.put(lensMat, sphere(0.024, 12, 8), 0, 0.068, 0.183, 0, 0, 0, 1, 1, 0.43);
   const camera = group('fpv_camera', g);
   camera.setLocalPosition(0, armed ? 0.16 : 0.068, armed ? 0.43 : 0.198);
   setLocalEulerRad(camera, 0, Math.PI, 0);
-  for (const sx of [-1, 1]) setLocalEulerRad(mesh(cylinder(0.005, 0.006, 0.132, 6), frameMat, sx * 0.054, 0.12, -0.137), 0, 0, -sx * 0.33);
+  for (const sx of [-1, 1]) b.cyl(frameMat, 0.005, 0.006, 0.132, 6, sx * 0.054, 0.12, -0.137, 0, 0, -sx * 0.33);
   const powerLead = new CatmullRomCurve3([
     new Vec3(0.034, 0.104, -0.099), new Vec3(0.030, 0.116, -0.134),
     new Vec3(0.063, 0.085, -0.140), new Vec3(0.058, 0.055, -0.111),
   ]);
-  mesh(tube(powerLead, 12, 0.006, 5), accentMat, 0, 0, 0);
-  const shoulder = cylinder(0.032, 0.032, 0.012, 12);
-  for (const [sx, c] of [[-1, '#ff2a1a'], [1, '#2aff5a']] as const) mesh(sphere(0.012, 6, 6), navMat(c), sx * 0.07, 0.09, 0.12);
+  b.put(accentMat, tube(powerLead, 10, 0.006, 5), 0, 0, 0);
+  const shoulder = cylinder(0.032, 0.032, 0.012, 10);
+  for (const [sx, c] of [[-1, '#ff2a1a'], [1, '#2aff5a']] as const) b.put(navMat(c), sphere(0.012, 6, 6), sx * 0.07, 0.09, 0.12);
   // Battery retention, protected propellers and sacrificial landing feet.
-  for (const z of [-0.07, 0.015]) mesh(roundedBox(0.112, 0.008, 0.018, 1, 0.003), frameMat, 0, 0.126, z);
+  for (const z of [-0.07, 0.015]) b.put(frameMat, roundedBox(0.112, 0.008, 0.018, 1, 0.003), 0, 0.126, z);
   for (const sx of [-1, 1]) {
-    setLocalEulerRad(mesh(cylinder(0.005, 0.005, 0.09, 6), hardware, sx * 0.052, 0.008, -0.06), 0, 0, sx * 0.22);
-    mesh(roundedBox(0.018, 0.012, 0.12, 1, 0.004), frameMat, sx * 0.062, -0.037, -0.03);
+    b.cyl(hardware, 0.005, 0.005, 0.09, 6, sx * 0.052, 0.008, -0.06, 0, 0, sx * 0.22);
+    b.put(frameMat, roundedBox(0.018, 0.012, 0.12, 1, 0.004), sx * 0.062, -0.037, -0.03);
   }
-  const motorGeo = cylinder(0.028, 0.034, 0.05, 16), hubGeo = cylinder(0.017, 0.017, 0.012, 8);
-  for (const [sx, sz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]] as const) {
-    const px = sx * 0.21, pz = sz * 0.21;
-    mesh(motorGeo, frameMat, px, 0.05, pz);
-    mesh(shoulder, hardware, px, 0.073, pz);
-    setLocalEulerRad(mesh(torus(0.126, 0.005, 5, 28), hardware, px, 0.071, pz), Math.PI / 2, 0, 0);
-    const rotor = group('fpv_rotor', g);
-    rotor.setLocalPosition(px, 0.085, pz);
+  const motorGeo = cylinder(0.028, 0.034, 0.05, 12), hubGeo = cylinder(0.017, 0.017, 0.012, 8);
+  const guardGeo = torus(0.126, 0.005, 4, 18);
+  const mTmp = new Mat4(), qTmp = new Quat(), sTmp = new Vec3();
+  const buildBladesGeo = (spinSign: number): Geo => {
+    const blades: Geo[] = [];
     for (let i = 0; i < 3; i++) {
-      const blade = mesh(fpvProp, propMat, 0, 0, 0, rotor);
-      setLocalEulerRad(blade, sx * sz * 0.16, i * 2 * Math.PI / 3, 0, 'YXZ');
-      blade.setLocalScale(1, 1, sx * sz);
+      const blade = fpvProp.clone();
+      sTmp.set(1, 1, spinSign);
+      blade.applyMatrix(composeMat(mTmp, Vec3.ZERO, quatFromEuler(qTmp, spinSign * 0.16, i * 2 * Math.PI / 3, 0, 'YXZ'), sTmp));
+      if (spinSign < 0) {
+        for (let k = 0; k < blade.indices.length; k += 3) {
+          const tmp = blade.indices[k + 1];
+          blade.indices[k + 1] = blade.indices[k + 2];
+          blade.indices[k + 2] = tmp;
+        }
+        blade.computeNormals();
+      }
+      blades.push(blade);
     }
-    mesh(hubGeo, frameMat, 0, 0, 0, rotor);
-    userData(rotor).spin = sx * sz;
+    return Geo.merge(blades)!;
+  };
+  const bladesPos = buildBladesGeo(1);
+  const bladesNeg = buildBladesGeo(-1);
+
+  for (const [sx, sz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]] as const) {
+    const px = sx * 0.21, pz = sz * 0.21, spin = sx * sz;
+    b.put(frameMat, motorGeo, px, 0.05, pz);
+    b.put(hardware, shoulder, px, 0.073, pz);
+    b.put(hardware, guardGeo, px, 0.071, pz, Math.PI / 2, 0, 0);
+    if (docked) {
+      b.put(propMat, spin > 0 ? bladesPos : bladesNeg, px, 0.085, pz);
+      b.put(frameMat, hubGeo, px, 0.085, pz);
+    } else {
+      const rotor = group('fpv_rotor', g);
+      rotor.setLocalPosition(px, 0.085, pz);
+      meshNode(spin > 0 ? bladesPos : bladesNeg, propMat, rotor, { castShadows: false, receiveShadows: true });
+      meshNode(hubGeo, frameMat, rotor, { castShadows: false, receiveShadows: true });
+      userData(rotor).spin = spin;
+    }
   }
+  b.flush(g, [], false);
   g.setLocalScale(armed ? 1.35 : 0.76, armed ? 1.35 : 0.76, armed ? 1.35 : 0.76);
   return g;
 }
@@ -208,7 +230,7 @@ export function buildSupportVehicleRig(team: Team): InstantiatedTankRig {
   const dock = (spot: { x: number; z: number }, armed: boolean) => {
     const cradle = group(armed ? 'carrier_dock_1' : 'carrier_dock_2', hullTiltGroup);
     cradle.setLocalPosition(spot.x, 1.824, spot.z);
-    const drone = buildFpvDrone(armed);
+    const drone = buildFpvDrone(armed, true);
     // Seat the lowest feature of each existing rig on its pad; keep the airborne scale.
     drone.setLocalPosition(0, armed ? 0.115 : 0.073, 0);
     cradle.addChild(drone);

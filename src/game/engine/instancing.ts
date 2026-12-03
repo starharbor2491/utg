@@ -19,7 +19,7 @@ import {
 import type { GraphNode, Material } from 'playcanvas';
 import { getDevice } from './app';
 import { addShaderHooks } from './materials';
-import type { Mat4, Quat, Vec3 } from './math';
+import type { Mat4 } from './math';
 import { Geo } from './geometry';
 import { rememberGeo, userData } from './scene';
 
@@ -58,7 +58,7 @@ export class InstancedMesh {
   count: number;
   private readonly vb: VertexBuffer;
   private readonly colorOffset: number;
-  private readonly attrOffsets = new Map<string, number>();
+  private readonly attrOffsets = new Map<string, { offset: number; components: 1 | 2 | 3 | 4 }>();
   private dirty = true;
 
   constructor(src: Mesh | Geo, material: Material, capacity: number, opts: InstancedMeshOptions = {}) {
@@ -82,7 +82,7 @@ export class InstancedMesh {
     if (attrs.length > EXTRA_SLOTS.length) throw new Error('Too many instance attributes');
     attrs.forEach((a, i) => {
       desc.push({ semantic: EXTRA_SLOTS[i], components: a.components, type: TYPE_FLOAT32 });
-      this.attrOffsets.set(a.name, stride);
+      this.attrOffsets.set(a.name, { offset: stride, components: a.components });
       stride += a.components;
       if (material instanceof StandardMaterial) material.setAttribute(a.name, EXTRA_SLOTS[i]);
     });
@@ -122,20 +122,6 @@ export class InstancedMesh {
     return out;
   }
 
-  /** Writes position, rotation and scale directly. */
-  setTRS(i: number, p: Vec3, q: Quat, s: Vec3): void {
-    const d = this.data, o = i * this.stride;
-    const { x, y, z, w } = q;
-    const x2 = x + x, y2 = y + y, z2 = z + z;
-    const xx = x * x2, xy = x * y2, xz = x * z2, yy = y * y2, yz = y * z2, zz = z * z2;
-    const wx = w * x2, wy = w * y2, wz = w * z2;
-    d[o] = (1 - (yy + zz)) * s.x; d[o + 1] = (xy + wz) * s.x; d[o + 2] = (xz - wy) * s.x; d[o + 3] = 0;
-    d[o + 4] = (xy - wz) * s.y; d[o + 5] = (1 - (xx + zz)) * s.y; d[o + 6] = (yz + wx) * s.y; d[o + 7] = 0;
-    d[o + 8] = (xz + wy) * s.z; d[o + 9] = (yz - wx) * s.z; d[o + 10] = (1 - (xx + yy)) * s.z; d[o + 11] = 0;
-    d[o + 12] = p.x; d[o + 13] = p.y; d[o + 14] = p.z; d[o + 15] = 1;
-    this.dirty = true;
-  }
-
   /** Linear RGB (Three's instanceColor values) plus optional alpha. */
   setColorAt(i: number, r: number, g: number, b: number, a = 1): void {
     if (this.colorOffset < 0) throw new Error('InstancedMesh created without color');
@@ -145,10 +131,13 @@ export class InstancedMesh {
   }
 
   setAttributeAt(i: number, name: string, a: number, b = 0, c = 0, d = 0): void {
-    const off = this.attrOffsets.get(name);
-    if (off === undefined) throw new Error(`Unknown instance attribute ${name}`);
-    const o = i * this.stride + off;
-    this.data[o] = a; this.data[o + 1] = b; this.data[o + 2] = c; this.data[o + 3] = d;
+    const attr = this.attrOffsets.get(name);
+    if (!attr) throw new Error(`Unknown instance attribute ${name}`);
+    const o = i * this.stride + attr.offset;
+    this.data[o] = a;
+    if (attr.components > 1) this.data[o + 1] = b;
+    if (attr.components > 2) this.data[o + 2] = c;
+    if (attr.components > 3) this.data[o + 3] = d;
     this.dirty = true;
   }
 
@@ -156,13 +145,13 @@ export class InstancedMesh {
     this.dirty = true;
   }
 
-  /** Uploads edited instances and applies count. Cheap when nothing changed. */
+  /** Uploads edited active instances and applies count. Cheap when nothing changed. */
   update(): void {
     const n = Math.max(0, Math.min(this.count, this.capacity));
     this.meshInstance.instancingCount = n;
     this.meshInstance.visible = n > 0;
     if (this.dirty) {
-      this.vb.setData(this.data);
+      if (n > 0) this.vb.unlock(0, n * this.stride * 4);
       this.dirty = false;
     }
   }
