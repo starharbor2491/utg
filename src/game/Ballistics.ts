@@ -988,6 +988,17 @@ export class BallisticsManager {
     return t;
   }
 
+  /** Prevents HE splash detonating outside a team's base dome from damaging defenders sheltered inside. */
+  private isSplashBlockedByDome(
+    world: TerrainQuery,
+    victimTeam: TankEntity['team'],
+    victimPos: Vec3,
+    blastPos: Vec3
+  ): boolean {
+    if (!world.isInsideBaseDome) return false;
+    return world.isInsideBaseDome(victimTeam, victimPos) && !world.isInsideBaseDome(victimTeam, blastPos);
+  }
+
   public update(
     dt: number,
     world: TerrainQuery,
@@ -1218,6 +1229,7 @@ export class BallisticsManager {
             const tank = tanks[tIdx];
             if (!tank.alive || tank === directVictim || tank.team === s.shooter?.team) continue;
             tank.getCenterMassWorld(this._splashCenter);
+            if (this.isSplashBlockedByDome(world, tank.team, this._splashCenter, this._hitPoint)) continue;
             const rawDist = this._hitPoint.distance(this._splashCenter);
             const effDist = Math.max(0, rawDist - tank.stats.hitRadius * 0.35);
             if (effDist < R) {
@@ -1417,6 +1429,7 @@ export class BallisticsManager {
               const tank = tanks[tIdx];
               if (!tank.alive || tank.team === m.shooter?.team) continue;
               tank.getCenterMassWorld(this._splashCenter);
+              if (this.isSplashBlockedByDome(world, tank.team, this._splashCenter, this._hitPoint)) continue;
               const d = Math.max(0, this._hitPoint.distance(this._splashCenter) - tank.stats.hitRadius * 0.45);
               if (d < rAir) {
                 const sDmg = Math.max(m.splashDamage, m.directDamage * 0.85) * (1 - d / rAir);
@@ -1450,6 +1463,7 @@ export class BallisticsManager {
               const tank = tanks[tIdx];
               if (!tank.alive || tank.team === m.shooter?.team) continue;
               tank.getCenterMassWorld(this._splashCenter);
+              if (this.isSplashBlockedByDome(world, tank.team, this._splashCenter, this._hitPoint)) continue;
               const d = Math.max(0, this._hitPoint.distance(this._splashCenter) - tank.stats.hitRadius * 0.4);
               if (d < m.splashRadius * 0.5) {
                 const sDmg = m.splashDamage * (1 - d / (m.splashRadius * 0.5));
@@ -1490,6 +1504,7 @@ export class BallisticsManager {
               const tank = tanks[tIdx];
               if (!tank.alive || tank.team === m.shooter?.team) continue;
               tank.getCenterMassWorld(this._splashCenter);
+              if (this.isSplashBlockedByDome(world, tank.team, this._splashCenter, worldHit.point)) continue;
               const d = Math.max(0, worldHit.point.distance(this._splashCenter) - tank.stats.hitRadius * 0.4);
               if (d < m.splashRadius) {
                 const sDmg = m.splashDamage * (1 - d / m.splashRadius);

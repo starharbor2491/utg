@@ -213,10 +213,47 @@
   min-height: 46px;
 }
 .fcs-self-destruct-btn:hover { background: rgba(178, 48, 34, 0.72); color: #fff; }
+.fcs-self-destruct-btn.is-confirming {
+  background: rgba(196, 38, 26, 0.9);
+  border-color: #ffaaa0;
+  color: #ffffff;
+}
 .fcs-self-destruct-btn[hidden] { display: none; }
+.fcs-settings-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+.fcs-audio-setting {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--fcs-text-2);
+}
+.fcs-audio-mute-btn {
+  padding: 4px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fcs-text);
+  font: 600 11px/1.2 var(--hud-font-mono);
+  cursor: pointer;
+}
+.fcs-audio-mute-btn:hover { background: rgba(255, 255, 255, 0.14); }
+.fcs-audio-mute-btn[aria-pressed="true"] {
+  border-color: rgba(255, 135, 113, 0.55);
+  color: #ffd5cd;
+}
+.fcs-audio-vol {
+  width: 78px;
+  accent-color: #e5c384;
+  cursor: pointer;
+}
 .fcs-missile-warn {
   position: fixed;
-  top: 66px;
+  top: 96px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 22;
@@ -233,7 +270,7 @@
 .fcs-missile-warn.is-active { display: block; }
 .fcs-sd-hold {
   position: fixed;
-  top: 108px;
+  top: 136px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 22;
@@ -427,7 +464,19 @@
   .fcs-briefing-footer { grid-template-columns: 1fr minmax(125px, 40%); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .fcs-badge-overheat { animation: none; }
+  .fcs-badge-overheat,
+  .fcs-base-heal-dot,
+  .fcs-missile-warn {
+    animation: none !important;
+  }
+  .fcs-hit-marker,
+  .fcs-kill-banner,
+  .fcs-damage-vignette,
+  .fcs-damage-arc,
+  .fcs-respawn-banner,
+  .fcs-base-heal-badge {
+    transition: none !important;
+  }
 }
 
 .fcs-briefing-backdrop { --menu-width: clamp(440px, 48vw, 690px); --mobile-preview: clamp(102px, 31dvh, 285px);

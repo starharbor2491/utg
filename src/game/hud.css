@@ -388,7 +388,7 @@
 .fcs-kill-banner {
   position: fixed;
   left: 50%;
-  top: calc(50% + 66px);
+  top: calc(50% - 86px);
   transform: translateX(-50%);
   padding: 4px 14px;
   background: var(--fcs-surface);
@@ -440,6 +440,7 @@
   position: fixed;
   left: 18px;
   bottom: 18px;
+  z-index: 15;
   display: flex;
   align-items: stretch;
   gap: 16px;
@@ -634,6 +635,7 @@
   position: fixed;
   right: 18px;
   bottom: 18px;
+  z-index: 15;
   padding: 8px 9px 9px;
   display: flex;
   flex-direction: column;
@@ -677,6 +679,7 @@
   position: fixed;
   right: 18px;
   bottom: 256px;
+  z-index: 15;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -1428,7 +1431,7 @@
 /* F5b FPV drone overlay — industrial square chrome */
 .fcs-fpv { position: absolute; inset: 0; pointer-events: none; display: none; z-index: 30; }
 .fcs-fpv.is-active { display: block; }
-.fcs-marker-layer { z-index: 2; }
+.fcs-marker-layer { position: fixed; inset: 0; pointer-events: none; z-index: 2; }
 .fcs-marker-layer.is-fpv { z-index: 31; }
 .fcs-fpv-tag {
   position: absolute; top: 18px; left: 18px;

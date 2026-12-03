@@ -103,9 +103,14 @@ export class HitCam {
       this.displayTimer > 1.2 &&
       this.activeReport?.weapon === 'cannon'
     ) {
-      this.activeReport.crewAlive = report.crewAlive;
-      const pct = Math.max(0, Math.min(100, (report.crewAlive / Math.max(1, report.crewTotal)) * 100));
-      this.hpFillEl.style.width = `${pct.toFixed(0)}%`;
+      // Only update the crew bar if the MG hit struck the SAME target as the active cannon card.
+      const sameTarget =
+        !report.victimId || !this.activeReport.victimId || report.victimId === this.activeReport.victimId;
+      if (sameTarget) {
+        this.activeReport.crewAlive = report.crewAlive;
+        const pct = Math.max(0, Math.min(100, (report.crewAlive / Math.max(1, report.crewTotal)) * 100));
+        this.hpFillEl.style.width = `${pct.toFixed(0)}%`;
+      }
       return;
     }
 
@@ -122,10 +127,14 @@ export class HitCam {
       this.headerStatusEl.textContent = report.killReason ?? 'TARGET DESTROYED';
       this.headerStatusEl.style.color = '#ff4b3a';
       this.rootEl.style.borderColor = 'rgba(217,70,54,0.75)';
-    } else if (report.ricochet || !report.penetrated) {
-      this.headerStatusEl.textContent = report.ricochet ? 'RICOCHET' : 'NO PENETRATION';
-      this.headerStatusEl.style.color = '#eae6dc';
-      this.rootEl.style.borderColor = 'rgba(232,169,56,0.34)';
+    } else if (report.ricochet) {
+      this.headerStatusEl.textContent = 'RICOCHET';
+      this.headerStatusEl.style.color = '#9be0ff';
+      this.rootEl.style.borderColor = 'rgba(130,210,255,0.52)';
+    } else if (!report.penetrated) {
+      this.headerStatusEl.textContent = 'NO PENETRATION';
+      this.headerStatusEl.style.color = '#d5d2c8';
+      this.rootEl.style.borderColor = 'rgba(234,230,220,0.34)';
     } else if (report.hitModules.length > 0) {
       this.headerStatusEl.textContent = 'CRITICAL DAMAGE';
       this.headerStatusEl.style.color = '#e8a938';
@@ -333,46 +342,130 @@ export class HitCam {
       return [sumX / 8, sumY / 8];
     };
 
-    // 1. Draw Ghostly X-Ray Outer MBT Armor Wireframe (Sloped Hull + Road Wheels + Rotated Turret)
-    drawWireBox(
-      [-1.85, 0.35, -3.95],
-      [1.85, 1.56, 3.82],
-      false,
-      'rgba(165, 200, 185, 0.28)',
-      'rgba(40, 62, 52, 0.14)',
-      1.05
-    );
-
-    // 7 Road wheel circles per side for authentic MBT X-ray silhouette
-    ctx.strokeStyle = 'rgba(165, 200, 185, 0.22)';
-    ctx.lineWidth = 0.9;
-    for (const sideX of [-1.52, 1.52]) {
-      for (let wIdx = 0; wIdx < 7; wIdx++) {
-        const wz = 2.7 - wIdx * 0.83;
-        const [wx, wy] = project(sideX, 0.44, wz);
-        ctx.beginPath();
-        ctx.arc(wx, wy, 0.34 * scale * 0.72, 0, Math.PI * 2);
-        ctx.stroke();
+    // 1. Draw Vehicle-Appropriate X-Ray Wireframe Silhouette (MBT / Wheeled / Helicopter / Jet)
+    const vCls = rep.vehicleClass ?? 'normal';
+    const wireStroke = 'rgba(165, 200, 185, 0.30)';
+    const wireFill = 'rgba(40, 62, 52, 0.14)';
+    const drawPoly3D = (pts3: [number, number, number][], stroke = wireStroke, fill: string | null = wireFill, lw = 1.05) => {
+      if (pts3.length < 2) return;
+      const pts2 = pts3.map(([x, y, z]) => project(x, y, z));
+      ctx.beginPath();
+      ctx.moveTo(pts2[0][0], pts2[0][1]);
+      for (let i = 1; i < pts2.length; i++) ctx.lineTo(pts2[i][0], pts2[i][1]);
+      if (pts3.length > 2) ctx.closePath();
+      if (fill) {
+        ctx.fillStyle = fill;
+        ctx.fill();
       }
-    }
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = lw;
+      ctx.stroke();
+    };
 
-    // Outer Turret Shell & 120mm Gun Barrel
-    drawWireBox(
-      [-1.48, 0.0, -2.95],
-      [1.48, 0.98, 1.35],
-      true,
-      'rgba(175, 212, 196, 0.34)',
-      'rgba(46, 70, 58, 0.14)',
-      1.1
-    );
-    drawWireBox(
-      [-0.14, 0.28, 1.35],
-      [0.14, 0.52, 5.45],
-      true,
-      'rgba(175, 212, 196, 0.38)',
-      null,
-      1.1
-    );
+    if (vCls === 'f22') {
+      // Fighter Jet: sleek nose/fuselage, canopy, swept delta wings, twin angled tail fins
+      drawWireBox([-0.75, 0.75, -3.8], [0.75, 1.55, 3.6], false, wireStroke, wireFill, 1.05);
+      drawWireBox([-0.42, 1.55, 0.6], [0.42, 2.02, 2.7], false, 'rgba(150, 218, 224, 0.36)', 'rgba(60, 110, 120, 0.14)', 1.0);
+      drawPoly3D([[0.75, 1.1, 1.6], [3.65, 1.05, -1.6], [3.45, 1.05, -2.55], [0.75, 1.1, -2.6]]);
+      drawPoly3D([[-0.75, 1.1, 1.6], [-3.65, 1.05, -1.6], [-3.45, 1.05, -2.55], [-0.75, 1.1, -2.6]]);
+      // Twin canted vertical stabilizers
+      drawPoly3D([[0.65, 1.5, -2.2], [1.35, 2.65, -3.55], [1.25, 2.65, -3.95], [0.65, 1.5, -3.65]]);
+      drawPoly3D([[-0.65, 1.5, -2.2], [-1.35, 2.65, -3.55], [-1.25, 2.65, -3.95], [-0.65, 1.5, -3.65]]);
+    } else if (vCls === 'littlebird' || vCls === 'apache') {
+      const isApache = vCls === 'apache';
+      // Helicopter fuselage, canopy, tail boom, tail fin & overhead main rotor disc
+      drawWireBox(
+        [isApache ? -0.95 : -0.82, 0.62, isApache ? -2.2 : -1.55],
+        [isApache ? 0.95 : 0.82, isApache ? 2.05 : 1.92, isApache ? 2.75 : 2.05],
+        false, wireStroke, wireFill, 1.05
+      );
+      // Tail boom + vertical tail fin
+      drawWireBox([-0.26, 1.15, isApache ? -4.7 : -3.8], [0.26, 1.65, isApache ? -2.2 : -1.55], false, wireStroke, wireFill, 1.0);
+      drawPoly3D([[0, 1.65, isApache ? -4.2 : -3.4], [0, 2.65, isApache ? -4.85 : -3.95], [0, 1.65, isApache ? -4.8 : -3.9]], wireStroke, wireFill, 1.0);
+      // Stub weapon wings + skids/gear
+      if (isApache) {
+        drawWireBox([-2.35, 1.05, -0.45], [2.35, 1.25, 0.55], false, 'rgba(175, 212, 196, 0.34)', wireFill, 1.0);
+      } else {
+        drawPoly3D([[-1.05, 0.16, -1.2], [-1.05, 0.16, 1.4]], wireStroke, null, 1.1);
+        drawPoly3D([[1.05, 0.16, -1.2], [1.05, 0.16, 1.4]], wireStroke, null, 1.1);
+      }
+      // Overhead rotor blades (X cross)
+      const ry = isApache ? 2.65 : 2.45;
+      const rSpan = isApache ? 3.5 : 2.9;
+      drawPoly3D([[-rSpan, ry, 0], [rSpan, ry, 0]], 'rgba(175, 218, 200, 0.42)', null, 1.15);
+      drawPoly3D([[0, ry, -rSpan], [0, ry, rSpan]], 'rgba(175, 218, 200, 0.42)', null, 1.15);
+    } else if (vCls === 'humvee' || vCls === 'rocket' || vCls === 'support' || vCls === 'aa') {
+      // Wheeled tactical chassis (4x4 Humvee or 6x6 Carrier/MLRS/AA)
+      const isHumvee = vCls === 'humvee';
+      const hw = isHumvee ? 1.18 : 1.42;
+      const hl = isHumvee ? 2.55 : 3.55;
+      drawWireBox([-hw, 0.55, -hl], [hw, 1.52, hl], false, wireStroke, wireFill, 1.05);
+      // Armored cab / roof or turret / pod
+      if (isHumvee) {
+        drawWireBox([-1.08, 1.52, -1.35], [1.08, 2.22, 1.05], false, 'rgba(175, 212, 196, 0.34)', wireFill, 1.05);
+      } else if (vCls === 'rocket') {
+        drawWireBox([-1.25, 1.52, 0.75], [1.25, 2.42, 2.95], false, wireStroke, wireFill, 1.0);
+        drawWireBox([-1.05, 0.0, -2.05], [1.05, 1.18, 0.95], true, 'rgba(175, 212, 196, 0.38)', wireFill, 1.1);
+      } else if (vCls === 'aa') {
+        drawWireBox([-1.22, 0.0, -1.65], [1.22, 0.98, 1.15], true, 'rgba(175, 212, 196, 0.36)', wireFill, 1.1);
+        drawWireBox([-0.48, 0.32, 1.15], [-0.28, 0.50, 3.8], true, 'rgba(175, 212, 196, 0.38)', null, 1.0);
+        drawWireBox([0.28, 0.32, 1.15], [0.48, 0.50, 3.8], true, 'rgba(175, 212, 196, 0.38)', null, 1.0);
+      } else {
+        drawWireBox([-1.25, 1.52, 0.6], [1.25, 2.42, 3.0], false, wireStroke, wireFill, 1.05);
+      }
+      // 4 or 6 large rubber wheel circles
+      const wheelZs = isHumvee ? [1.65, -1.65] : [2.25, -0.35, -2.35];
+      ctx.strokeStyle = 'rgba(165, 200, 185, 0.30)';
+      ctx.lineWidth = 1.15;
+      for (const sideX of [-(hw + 0.05), hw + 0.05]) {
+        for (const wz of wheelZs) {
+          const [wx, wy] = project(sideX, 0.55, wz);
+          ctx.beginPath();
+          ctx.arc(wx, wy, 0.52 * scale * 0.72, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+    } else {
+      // Tracked MBT / Heavy / IFV silhouette
+      drawWireBox(
+        [-1.85, 0.35, -3.95],
+        [1.85, 1.56, 3.82],
+        false,
+        wireStroke,
+        wireFill,
+        1.05
+      );
+      // 7 Road wheel circles per side
+      ctx.strokeStyle = 'rgba(165, 200, 185, 0.22)';
+      ctx.lineWidth = 0.9;
+      for (const sideX of [-1.52, 1.52]) {
+        for (let wIdx = 0; wIdx < 7; wIdx++) {
+          const wz = 2.7 - wIdx * 0.83;
+          const [wx, wy] = project(sideX, 0.44, wz);
+          ctx.beginPath();
+          ctx.arc(wx, wy, 0.34 * scale * 0.72, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+      // Outer Turret Shell & Gun Barrel
+      const bLen = vCls === 'ifv' ? 3.8 : 5.45;
+      drawWireBox(
+        [-1.48, 0.0, -2.95],
+        [1.48, 0.98, 1.35],
+        true,
+        'rgba(175, 212, 196, 0.34)',
+        'rgba(46, 70, 58, 0.14)',
+        1.1
+      );
+      drawWireBox(
+        [-0.14, 0.28, 1.35],
+        [0.14, 0.52, bLen],
+        true,
+        'rgba(175, 212, 196, 0.38)',
+        null,
+        1.1
+      );
+    }
 
     // 2. Animation timeline: 0..0.24s incoming shell, 0.24..1.0s internal penetration + spall
     const tNorm = Math.min(1.35, this.animElapsed / this.REPLAY_DURATION);
@@ -497,56 +590,103 @@ export class HitCam {
       ctx.fill();
     } else {
       const [pEntryX, pEntryY] = project(ex0, ey0, ez0);
-      const [pxEnd, pyEnd, pzEnd] = rep.penEndLocal;
-      const curPenX = ex0 + (pxEnd - ex0) * internalT;
-      const curPenY = ey0 + (pyEnd - ey0) * internalT;
-      const curPenZ = ez0 + (pzEnd - ez0) * internalT;
-      const [pPenX, pPenY] = project(curPenX, curPenY, curPenZ);
-
-      // Spall shrapnel cone streaks
-      for (const ray of rep.spallRays) {
-        const [rsx, rsy, rsz] = ray.start;
-        const [rex, rey, rez] = ray.end;
-        const rx = rsx + (rex - rsx) * internalT;
-        const ry = rsy + (rey - rsy) * internalT;
-        const rz = rsz + (rez - rsz) * internalT;
-        const [psX, psY] = project(rsx, rsy, rsz);
-        const [peX, peY] = project(rx, ry, rz);
-
-        ctx.strokeStyle = ray.hitModule
-          ? 'rgba(255, 92, 64, 0.88)'
-          : 'rgba(232, 169, 56, 0.45)';
-        ctx.lineWidth = ray.hitModule ? 1.35 : 0.9;
+      if (rep.ricochet) {
+        // Distinct ricochet bounce streak glancing upward & outward off armor
+        const rx = dx * 0.65;
+        const ry = Math.abs(dy) + 0.72;
+        const rz = dz * 0.65;
+        const rLen = Math.hypot(rx, ry, rz) || 1;
+        const bounceDist = 2.8 * internalT;
+        const [pBounceX, pBounceY] = project(
+          ex0 + (rx / rLen) * bounceDist,
+          ey0 + (ry / rLen) * bounceDist,
+          ez0 + (rz / rLen) * bounceDist
+        );
+        ctx.strokeStyle = '#9be0ff';
+        ctx.lineWidth = 2.0;
         ctx.beginPath();
-        ctx.moveTo(psX, psY);
-        ctx.lineTo(peX, peY);
+        ctx.moveTo(pEntryX, pEntryY);
+        ctx.lineTo(pBounceX, pBounceY);
         ctx.stroke();
+
+        ctx.fillStyle = '#e8f8ff';
+        ctx.beginPath();
+        ctx.arc(pBounceX, pBounceY, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        const sparkGrad = ctx.createRadialGradient(pEntryX, pEntryY, 0.5, pEntryX, pEntryY, 9);
+        sparkGrad.addColorStop(0, 'rgba(230, 248, 255, 0.95)');
+        sparkGrad.addColorStop(0.5, 'rgba(110, 205, 255, 0.65)');
+        sparkGrad.addColorStop(1, 'rgba(80, 175, 255, 0)');
+        ctx.fillStyle = sparkGrad;
+        ctx.beginPath();
+        ctx.arc(pEntryX, pEntryY, 9, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (!rep.penetrated) {
+        // Distinct non-penetration stopped impact shock ring (no internal penetrator)
+        const ringR = 4 + internalT * 8.5;
+        ctx.strokeStyle = `rgba(234, 230, 220, ${(0.85 * (1 - internalT * 0.55)).toFixed(2)})`;
+        ctx.lineWidth = 1.7;
+        ctx.beginPath();
+        ctx.arc(pEntryX, pEntryY, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = 'rgba(255, 220, 160, 0.85)';
+        ctx.beginPath();
+        ctx.arc(pEntryX, pEntryY, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const [pxEnd, pyEnd, pzEnd] = rep.penEndLocal;
+        const curPenX = ex0 + (pxEnd - ex0) * internalT;
+        const curPenY = ey0 + (pyEnd - ey0) * internalT;
+        const curPenZ = ez0 + (pzEnd - ez0) * internalT;
+        const [pPenX, pPenY] = project(curPenX, curPenY, curPenZ);
+
+        // Spall shrapnel cone streaks
+        for (const ray of rep.spallRays) {
+          const [rsx, rsy, rsz] = ray.start;
+          const [rex, rey, rez] = ray.end;
+          const rx = rsx + (rex - rsx) * internalT;
+          const ry = rsy + (rey - rsy) * internalT;
+          const rz = rsz + (rez - rsz) * internalT;
+          const [psX, psY] = project(rsx, rsy, rsz);
+          const [peX, peY] = project(rx, ry, rz);
+
+          ctx.strokeStyle = ray.hitModule
+            ? 'rgba(255, 92, 64, 0.88)'
+            : 'rgba(232, 169, 56, 0.45)';
+          ctx.lineWidth = ray.hitModule ? 1.35 : 0.9;
+          ctx.beginPath();
+          ctx.moveTo(psX, psY);
+          ctx.lineTo(peX, peY);
+          ctx.stroke();
+        }
+
+        // Main penetrator core beam inside armor
+        ctx.strokeStyle = '#ffdf9e';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(pEntryX, pEntryY);
+        ctx.lineTo(pPenX, pPenY);
+        ctx.stroke();
+
+        // Glowing penetrator head
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(pPenX, pPenY, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Armor entry breach starburst
+        const pulse = 5.5 + Math.sin(this.animElapsed * 18) * 1.4;
+        const grad = ctx.createRadialGradient(pEntryX, pEntryY, 0.5, pEntryX, pEntryY, pulse * 1.9);
+        grad.addColorStop(0, 'rgba(255, 250, 220, 0.95)');
+        grad.addColorStop(0.45, 'rgba(255, 110, 48, 0.78)');
+        grad.addColorStop(1, 'rgba(217, 70, 54, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(pEntryX, pEntryY, pulse * 1.9, 0, Math.PI * 2);
+        ctx.fill();
       }
-
-      // Main penetrator core beam inside armor
-      ctx.strokeStyle = '#ffdf9e';
-      ctx.lineWidth = 2.4;
-      ctx.beginPath();
-      ctx.moveTo(pEntryX, pEntryY);
-      ctx.lineTo(pPenX, pPenY);
-      ctx.stroke();
-
-      // Glowing penetrator head
-      ctx.fillStyle = '#ffffff';
-      ctx.beginPath();
-      ctx.arc(pPenX, pPenY, 2.8, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Armor entry breach starburst
-      const pulse = 5.5 + Math.sin(this.animElapsed * 18) * 1.4;
-      const grad = ctx.createRadialGradient(pEntryX, pEntryY, 0.5, pEntryX, pEntryY, pulse * 1.9);
-      grad.addColorStop(0, 'rgba(255, 250, 220, 0.95)');
-      grad.addColorStop(0.45, 'rgba(255, 110, 48, 0.78)');
-      grad.addColorStop(1, 'rgba(217, 70, 54, 0)');
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(pEntryX, pEntryY, pulse * 1.9, 0, Math.PI * 2);
-      ctx.fill();
     }
 
     ctx.restore();

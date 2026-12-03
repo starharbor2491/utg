@@ -25,6 +25,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node scripts/damage-selftest.mjs
+      - run: node scripts/sim-fuzz.mjs
       - run: npm run build:single
       - name: Include offline game and UX audit
         run: |

@@ -419,6 +419,10 @@ export class Match {
     this.tanks[0] = next;
   }
 
+  public pushFeed(text: string, accent: MatchFeedEntry['accent'], actor?: TankEntity, target?: TankEntity): void {
+    this._pushFeed(text, accent, actor, target);
+  }
+
   private _pushFeed(text: string, accent: MatchFeedEntry['accent'], actor?: TankEntity, target?: TankEntity): void {
     this.feed.unshift({
       id: ++this.feedId,

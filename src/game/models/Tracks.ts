@@ -1,4 +1,4 @@
-import type { Mesh, StandardMaterial } from 'playcanvas';
+import { BoundingBox, type Mesh, type StandardMaterial } from 'playcanvas';
 import type { InstantiatedTankRig } from '../AssetLoader';
 import { box, cylinder, extrude, Geo, geoFromMesh, Path, roundedBox, Shape } from '../engine/geometry';
 import { InstancedMesh } from '../engine/instancing';
@@ -101,7 +101,11 @@ export function addMovingTracks(rig: InstantiatedTankRig): void {
       name: `moving_track_${side}`, parent: rig.hullTiltGroup, castShadows: false, receiveShadows: true,
     });
     const beltShape = new Shape();
-    const midY = 0.0225 + radius, inset = radius - 0.022;
+    const midY = 0.0225 + radius, inset = radius + 0.008;
+    mesh.entity.render!.customAabb = new BoundingBox(
+      new Vec3(x, midY, (front + rear) * 0.5),
+      new Vec3(width * 0.52, radius + 0.05, (front - rear) * 0.5 + radius + 0.05)
+    );
     beltShape.moveTo(rear, midY - inset).lineTo(front, midY - inset)
       .absarc(front, midY, inset, -Math.PI / 2, Math.PI / 2, false)
       .lineTo(rear, midY + inset).absarc(rear, midY, inset, Math.PI / 2, Math.PI * 1.5, false);

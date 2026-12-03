@@ -161,11 +161,12 @@ function makeEnergyDomeMaterial(team: Team): StandardMaterial {
       float NoV = clamp(abs(dot(nW, vDir)), 0.0, 1.0);
       float fresnel = pow(1.0 - NoV, 2.4);
 
-      // Seamless spherical-azimuth / elevation hex mapping (blend cap projection near zenith)
+      // Seamless spherical-azimuth / elevation hex mapping (integer period 100 across 2*PI avoids +-PI seam)
       vec3 unitP = normalize(vDomeLocal + vec3(0.0, 0.0001, 0.0));
       float az = atan(unitP.x, unitP.z);
+      float azTurns = az * 0.159154943 + 0.5;
       float elev = asin(clamp(unitP.y, -1.0, 1.0));
-      vec2 sideUV = vec2(az * 16.0, elev * 16.0);
+      vec2 sideUV = vec2(azTurns * 100.0, elev * 15.9154943);
       vec2 capUV = unitP.xz * 26.0;
       float capBlend = smoothstep(0.72, 0.92, unitP.y);
       float hex = mix(domeHexEdge(sideUV), domeHexEdge(capUV), capBlend);
@@ -187,8 +188,9 @@ function makeEnergyDomeMaterial(team: Team): StandardMaterial {
       float oSkirt = pow(1.0 - smoothstep(0.0, 14.0, max(vDomeLocal.y, 0.0)), 2.2);
       float oPulse = pow(0.5 + 0.5 * sin(vDomeLocal.y * 0.14 - uTime * 2.2), 5.0);
       vec3 oU = normalize(vDomeLocal + vec3(0.0, 0.0001, 0.0));
+      float oAzTurns = atan(oU.x, oU.z) * 0.159154943 + 0.5;
       float oHex = mix(
-        domeHexEdge(vec2(atan(oU.x, oU.z) * 16.0, asin(clamp(oU.y, -1.0, 1.0)) * 16.0)),
+        domeHexEdge(vec2(oAzTurns * 100.0, asin(clamp(oU.y, -1.0, 1.0)) * 15.9154943)),
         domeHexEdge(oU.xz * 26.0),
         smoothstep(0.72, 0.92, oU.y)
       );

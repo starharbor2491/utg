@@ -707,6 +707,7 @@ function wrapAnglePi(a: number): number {
 }
 
 const _nearObsScratch: import('./types').ObstacleCollider[] = [];
+const _pushObsScratch: import('./types').ObstacleCollider[] = [];
 
 const MODULE_LABELS: Record<ModuleId, { label: string; damagedEffect: string; destroyedEffect: string }> = {
   engine: { label: 'ENGINE', damagedEffect: 'POWER LOSS (-40%)', destroyedEffect: 'DESTROYED (IMMOBILE)' },
@@ -808,6 +809,12 @@ export class Tank implements TankEntity {
   public inBaseHealing = false;
   private _replicaMode = false;
   private readonly _repVisualPos = new Vec3();
+  private _repVisualYaw = 0;
+  private _repVisualTiltX = 0;
+  private _repVisualTiltY = 0;
+  private _repVisualTiltZ = 0;
+  private _repVisualTurretYaw = 0;
+  private _repVisualGunPitch = 0;
   private _repVisualInit = false;
 
   public hitCounter = 0;
@@ -983,15 +990,22 @@ export class Tank implements TankEntity {
       if (rt) rt.integrity = clamp(s[26 + i], 0, rt.maxIntegrity);
     });
     this._recountCrew();
-    if (!this._repVisualInit || this._repVisualPos.distanceSq(this.position) > 36 || !wasAlive) {
+    const snapVisual = !this._repVisualInit || this._repVisualPos.distanceSq(this.position) > 36 || !wasAlive;
+    if (snapVisual) {
       this._repVisualPos.copy(this.position);
+      this._repVisualYaw = this.hullYaw;
+      this._repVisualTiltX = this.hullTilt.x;
+      this._repVisualTiltY = this.hullTilt.y;
+      this._repVisualTiltZ = this.hullTilt.z;
+      this._repVisualTurretYaw = this.turretRelYaw;
+      this._repVisualGunPitch = this.gunPitch;
       this._repVisualInit = true;
+      this.root.setLocalPosition(this._repVisualPos);
+      setLocalEulerRad(this.root, 0, this._repVisualYaw, 0);
+      setLocalEulerRad(this.rig.hullTiltGroup, this._repVisualTiltX, this._repVisualTiltY, this._repVisualTiltZ, 'YXZ');
+      setLocalEulerRad(this.rig.turretPivot, 0, this._repVisualTurretYaw, 0);
+      setLocalEulerRad(this.rig.gunPivot, -this._repVisualGunPitch, 0, 0);
     }
-    this.root.setLocalPosition(this._repVisualPos);
-    setLocalEulerRad(this.root, 0, this.hullYaw, 0);
-    setLocalEulerRad(this.rig.hullTiltGroup, s[7], s[8], s[9], 'YXZ');
-    setLocalEulerRad(this.rig.turretPivot, 0, this.turretRelYaw, 0);
-    setLocalEulerRad(this.rig.gunPivot, -this.gunPitch, 0, 0);
     this.rig.rocketMeshes.forEach((mesh, i) => setVisible(mesh, i >= this.rig.rocketMeshes.length - this._rocketsLeft));
     if (wasAlive && s[13] === 0) {
       this._replicaMode = true;
@@ -1005,29 +1019,40 @@ export class Tank implements TankEntity {
 
   public animateDuelReplica(dt: number): void {
     if (!this.alive) return;
+    const safeDt = Math.min(Math.max(dt, 0.0001), 0.05);
     if (this._repVisualInit) {
-      this._repVisualPos.addScaled(this.velocity, Math.min(dt, 0.05));
-      const blend = 1 - Math.exp(-18 * Math.min(dt, 0.05));
+      this._repVisualPos.addScaled(this.velocity, safeDt);
+      const blend = 1 - Math.exp(-18 * safeDt);
       this._repVisualPos.lerp(this._repVisualPos, this.position, blend);
+      this._repVisualYaw = wrapAnglePi(this._repVisualYaw + wrapAnglePi(this.hullYaw - this._repVisualYaw) * blend);
+      this._repVisualTiltX = wrapAnglePi(this._repVisualTiltX + wrapAnglePi(this.hullTilt.x - this._repVisualTiltX) * blend);
+      this._repVisualTiltY = wrapAnglePi(this._repVisualTiltY + wrapAnglePi(this.hullTilt.y - this._repVisualTiltY) * blend);
+      this._repVisualTiltZ = wrapAnglePi(this._repVisualTiltZ + wrapAnglePi(this.hullTilt.z - this._repVisualTiltZ) * blend);
+      this._repVisualTurretYaw = wrapAnglePi(this._repVisualTurretYaw + wrapAnglePi(this.turretRelYaw - this._repVisualTurretYaw) * blend);
+      this._repVisualGunPitch += (this.gunPitch - this._repVisualGunPitch) * blend;
       this.root.setLocalPosition(this._repVisualPos);
+      setLocalEulerRad(this.root, 0, this._repVisualYaw, 0);
+      setLocalEulerRad(this.rig.hullTiltGroup, this._repVisualTiltX, this._repVisualTiltY, this._repVisualTiltZ, 'YXZ');
+      setLocalEulerRad(this.rig.turretPivot, 0, this._repVisualTurretYaw, 0);
+      setLocalEulerRad(this.rig.gunPivot, -this._repVisualGunPitch, 0, 0);
     }
     if (this.stats.drive === 'air') {
-      this.rig.spinRotors?.(dt * (0.42 + this.flightThrottle * 0.7));
+      this.rig.spinRotors?.(safeDt * (0.42 + this.flightThrottle * 0.7));
       if (this.stats.airModel === 'jet') {
         this.rig.articulate?.(this.flightThrottle);
         this.rig.setGear?.(this.position.y <= 26 && this.velocity.length() < 68);
       }
     } else {
-      this.rig.spinRotors?.(dt);
+      this.rig.spinRotors?.(safeDt);
       if (this.rig.wheels.length > 0 && Math.abs(this.speed) > 0.05) {
-        this.wheelDistAccum += this.speed * dt;
+        this.wheelDistAccum += this.speed * safeDt;
         for (const w of this.rig.wheels) {
           setLocalEulerRad(w.node, this.wheelDistAccum / w.radius, 0, 0);
         }
-        for (const track of this.rig.tracks ?? []) track.advance(this.speed * dt);
+        for (const track of this.rig.tracks ?? []) track.advance(this.speed * safeDt);
       }
     }
-    if (this.stats.airModel !== 'jet') this.rig.articulate?.(this.gunPitch);
+    if (this.stats.airModel !== 'jet') this.rig.articulate?.(this._repVisualGunPitch);
   }
 
   /** Rocket pods: rounds remaining in the current pod (0 once empty until reload finishes). */
@@ -1165,8 +1190,9 @@ export class Tank implements TankEntity {
 
     this._clock += safeDt;
 
-    // ---- Base Repair & Resupply inside own team's energy dome ----
-    const insideOwnBase = Boolean(world.isInsideBaseDome?.(this.team, this.position));
+    // ---- Base Repair & Resupply inside own team's energy dome (aircraft must be grounded, AGL < 3 m) ----
+    const baseAgl = this.stats.drive === 'air' ? this.position.y - world.getHeightAt(this.position.x, this.position.z) : 0;
+    const insideOwnBase = Boolean(world.isInsideBaseDome?.(this.team, this.position)) && (this.stats.drive !== 'air' || baseAgl < 3);
     this.inBaseHealing = insideOwnBase;
     if (insideOwnBase) {
       if (this.fireT > 0) {
@@ -1549,7 +1575,7 @@ export class Tank implements TankEntity {
           if (this._rocketsLeft <= 0 || !canFireCannon) {
             this.salvoActive = false;
             if (this._rocketsLeft <= 0) {
-              this.cannonCooldown = this.cannonReloadDuration;
+              this.cannonCooldown = this.cannonReloadDuration * reloadMult;
             }
           }
         } else if (
@@ -1676,6 +1702,7 @@ export class Tank implements TankEntity {
     const limit = world.worldHalfSize - 8;
     if (Math.abs(p.x) > limit) { p.x = Math.sign(p.x) * limit; v.x = 0; }
     if (Math.abs(p.z) > limit) { p.z = Math.sign(p.z) * limit; v.z = 0; }
+    if (p.y > 1300) { p.y = 1300; v.y = Math.min(0, v.y); }
     const nextWater = world.getWaterDepthAt?.(p.x, p.z) ?? 0;
     const floor = world.getHeightAt(p.x, p.z) + nextWater;
     if (p.y <= floor + 0.06) {
@@ -2249,9 +2276,50 @@ export class Tank implements TankEntity {
       if (other.alive) {
         other.position.x -= nx * overlap * (1 - pushShare);
         other.position.z -= nz * overlap * (1 - pushShare);
+        other._clampAfterExternalPush(world);
       }
       this.speed *= 0.72;
     }
+  }
+
+  private _clampAfterExternalPush(world: TerrainQuery): void {
+    const isAir = this.stats.drive === 'air';
+    this.enforceEnemyBaseDome(world, isAir);
+    const myR = this.stats.collisionRadius;
+    let obstacles: readonly import('./types').ObstacleCollider[];
+    let obsCount: number;
+    if (world.queryObstaclesCircle) {
+      obsCount = world.queryObstaclesCircle(this.position.x, this.position.z, myR + 12, _pushObsScratch);
+      obstacles = _pushObsScratch;
+    } else {
+      obstacles = world.getObstacles();
+      obsCount = obstacles.length;
+    }
+    for (let i = 0; i < obsCount; i++) {
+      const obs = obstacles[i];
+      if (obs.destroyed || obs.lightCover) continue;
+      if (isAir && this.position.y > obs.y + obs.height + 1) continue;
+      const dx = this.position.x - obs.x;
+      const dz = this.position.z - obs.z;
+      const minDist = myR + obs.radius;
+      const distSq = dx * dx + dz * dz;
+      if (distSq >= minDist * minDist) continue;
+      const dist = Math.max(0.001, Math.sqrt(distSq));
+      const overlap = minDist - dist;
+      this.position.x += (dx / dist) * overlap;
+      this.position.z += (dz / dist) * overlap;
+    }
+    const limit = world.worldHalfSize - 8;
+    this.position.x = clamp(this.position.x, -limit, limit);
+    this.position.z = clamp(this.position.z, -limit, limit);
+    const groundY = world.getHeightAt(this.position.x, this.position.z);
+    if (isAir) {
+      const floor = groundY + (world.getWaterDepthAt?.(this.position.x, this.position.z) ?? 0);
+      if (this.position.y < floor) this.position.y = floor;
+    } else {
+      this.position.y = groundY;
+    }
+    this.root.setLocalPosition(this.position);
   }
 
   public getMuzzleWorld(outPos: Vec3, outDir: Vec3): void {
@@ -2787,18 +2855,29 @@ export class Tank implements TankEntity {
     let ricochet = false;
     let penetrated = false;
     let entryPart: 'hull' | 'turret' | null = null;
-    let ex = 0, ey = 0, ez = 0;
-    const penEnd: [number, number, number] = [0, 0, 0];
+    // Default X-ray entry & direction in victim hull-local space (used for blast-only hits too)
+    worldToLocal(this.rig.hullTiltGroup, _tmpVecA.copy(hitWorldPos));
+    let ex = _tmpVecA.x, ey = _tmpVecA.y, ez = _tmpVecA.z;
+    const penEnd: [number, number, number] = [ex, ey, ez];
+    const dirLocal: [number, number, number] = [0, 0, 1];
+    if (attackerPos) {
+      _tmpVecB.sub2(hitWorldPos, attackerPos);
+      if (_tmpVecB.lengthSq() > 1e-6) {
+        _tmpVecB.normalize();
+        this._rayToPartLocal(this.rig.hullTiltGroup, hitWorldPos, _tmpVecB, _hO, _hD);
+        dirLocal[0] = _hD.x; dirLocal[1] = _hD.y; dirLocal[2] = _hD.z;
+      }
+    }
 
     // ---------- HE blast path (splash victims / dedicated blast calls) ----------
     if (hasBlast && blastC && spec) {
       this._applyBlast(blastC, blastR, spec);
       if (this.dbgTakeDamage) this.dbgTakeDamage.aliveAfterBlast = this.alive;
-      if (!this.alive) { this._inTakeDamage = false; this._finishDamageReport(armorZone, weapon, spec, hitModules, spallRays, ex, ey, ez, penEnd, entryPart, ricochet, penetrated); return true; }
+      if (!this.alive) { this._inTakeDamage = false; this._finishDamageReport(armorZone, weapon, spec, hitModules, spallRays, ex, ey, ez, penEnd, dirLocal, entryPart, ricochet, penetrated); return true; }
       // splash-only callers pass no shellDirWorld -> done after blast
       if (!shellDirWorld) {
         this._inTakeDamage = false;
-        this._finishDamageReport(armorZone, weapon, spec, hitModules, spallRays, ex, ey, ez, penEnd, entryPart, ricochet, penetrated);
+        this._finishDamageReport(armorZone, weapon, spec, hitModules, spallRays, ex, ey, ez, penEnd, dirLocal, entryPart, ricochet, penetrated);
         return false;
       }
     }
@@ -2811,6 +2890,7 @@ export class Tank implements TankEntity {
       // transform into both part spaces
       this._rayToPartLocal(this.rig.hullTiltGroup, ro, dir, _hO, _hD);
       this._rayToPartLocal(this.rig.turretPivot as Entity, ro, dir, _tO, _tD);
+      dirLocal[0] = _hD.x; dirLocal[1] = _hD.y; dirLocal[2] = _hD.z;
 
       const tHull = rayBox(_hO.x, _hO.y, _hO.z, _hD.x, _hD.y, _hD.z,
         this.hullBoundsMin.x, this.hullBoundsMin.y, this.hullBoundsMin.z,
@@ -2823,16 +2903,16 @@ export class Tank implements TankEntity {
       if (tHull !== null && tHull < entryT) { entryT = tHull; entryPart = 'hull'; }
       if (tTurret !== null && tTurret < entryT) { entryT = tTurret; entryPart = 'turret'; }
 
-      // entry point in world space
-      const entryWorld = _entryW.copy(ro).addScaled(dir, Number.isFinite(entryT) ? entryT : 0);
-      ex = entryWorld.x; ey = entryWorld.y; ez = entryWorld.z;
+      // entry point in world space -> victim hull-local space for XRay report
+      const entryWorld = _entryW.copy(ro).addScaled(dir, Number.isFinite(entryT) ? entryT : 6);
+      worldToLocal(this.rig.hullTiltGroup, _tmpVecA.copy(entryWorld));
+      ex = _tmpVecA.x; ey = _tmpVecA.y; ez = _tmpVecA.z;
+      penEnd[0] = ex; penEnd[1] = ey; penEnd[2] = ez;
 
-      // local coords of entry for the XRay report
+      // entry-part local coords for armor zone UV lookup
       if (entryPart === 'turret') {
         _tmpVecA.copy(entryWorld);
         worldToLocal(this.rig.turretPivot, _tmpVecA);
-      } else {
-        worldToLocal(this.rig.hullTiltGroup, _tmpVecA.copy(entryWorld));
       }
       const lx = _tmpVecA.x, ly = _tmpVecA.y, lz = _tmpVecA.z;
 
@@ -2918,18 +2998,22 @@ export class Tank implements TankEntity {
                 .addScaled(basisA, Math.cos(ang) * spread)
                 .addScaled(basisB, Math.sin(ang) * spread)
                 .normalize();
-              // record ray for xray
+              // record ray for xray in victim hull-local space
+              worldToLocal(this.rig.hullTiltGroup, _tmpVecA.copy(spallOrigin));
+              const rsx = _tmpVecA.x, rsy = _tmpVecA.y, rsz = _tmpVecA.z;
+              _tmpVecA.copy(spallOrigin).addScaled(_spallDir, spallLen);
+              worldToLocal(this.rig.hullTiltGroup, _tmpVecA);
               spallRays.push({
-                start: [spallOrigin.x, spallOrigin.y, spallOrigin.z],
-                end: [spallOrigin.x + _spallDir.x * spallLen, spallOrigin.y + _spallDir.y * spallLen, spallOrigin.z + _spallDir.z * spallLen],
+                start: [rsx, rsy, rsz],
+                end: [_tmpVecA.x, _tmpVecA.y, _tmpVecA.z],
                 hitModule: false,
               });
               this._rayDamageModules(hitModules, spallOrigin, _spallDir, spallLen, md.spall, spallRays[spallRays.length - 1]);
             }
           }
-          penEnd[0] = lx + _hD.x * pathLen; // approx in entry part local
-          penEnd[1] = ly + _hD.y * pathLen;
-          penEnd[2] = lz + _hD.z * pathLen;
+          penEnd[0] = ex + _hD.x * pathLen;
+          penEnd[1] = ey + _hD.y * pathLen;
+          penEnd[2] = ez + _hD.z * pathLen;
         } else if (chip > 0 && hitModules.size === 0) {
           // Worn hardware stays tied to this impact location; it does not spill into another module.
           let closestId: ModuleId | null = null;
@@ -2965,7 +3049,7 @@ export class Tank implements TankEntity {
     }
     if (!this.alive) {
       this._inTakeDamage = false;
-      this._finishDamageReport(armorZone, weapon, spec, hitModules, spallRays, ex, ey, ez, penEnd, entryPart, ricochet, penetrated);
+      this._finishDamageReport(armorZone, weapon, spec, hitModules, spallRays, ex, ey, ez, penEnd, dirLocal, entryPart, ricochet, penetrated);
       return true;
     }
     this._checkKO();
@@ -2973,7 +3057,7 @@ export class Tank implements TankEntity {
 
     if (this.dbgTakeDamage) { this.dbgTakeDamage.entryPart = entryPart; this.dbgTakeDamage.penetrated = penetrated; this.dbgTakeDamage.ricochet = ricochet; this.dbgTakeDamage.armorZone = armorZone; this.dbgTakeDamage.modulesHit = hitModules.size; this.dbgTakeDamage.applied = this.dbgDamageCalls; }
     this._inTakeDamage = false;
-    this._finishDamageReport(armorZone, weapon, spec, hitModules, spallRays, ex, ey, ez, penEnd, entryPart, ricochet, penetrated);
+    this._finishDamageReport(armorZone, weapon, spec, hitModules, spallRays, ex, ey, ez, penEnd, dirLocal, entryPart, ricochet, penetrated);
     void attackerPos;
     return killed;
   }
@@ -3015,6 +3099,7 @@ export class Tank implements TankEntity {
     spallRays: XRaySpallRay[],
     ex: number, ey: number, ez: number,
     penEnd: [number, number, number],
+    dirLocal: [number, number, number],
     entryPart: 'hull' | 'turret' | null,
     ricochet: boolean,
     penetrated: boolean
@@ -3040,6 +3125,8 @@ export class Tank implements TankEntity {
       });
     }
     this.lastXRayReport = {
+      victimId: this.id,
+      vehicleClass: this.stats.vehicleClass,
       armorZone: ricochet ? `${armorZone} (RICOCHET)` : armorZone,
       penetrated,
       ricochet,
@@ -3048,7 +3135,7 @@ export class Tank implements TankEntity {
       weapon,
       entryLocal: [ex, ey, ez],
       penEndLocal: penEnd,
-      dirLocal: [0, 0, 0],
+      dirLocal: [dirLocal[0], dirLocal[1], dirLocal[2]],
       turretRelYaw: this.turretRelYaw,
       spallRays,
       hitModules: entries,

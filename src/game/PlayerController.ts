@@ -44,6 +44,10 @@ export class PlayerController {
   private _droneDY = 0;
   private _edgeLmb = false;
   private _edgeRmb = false;
+  private _edgeKeyF = false;
+  private _edgeMG = false;
+  /** 120 ms reload shot buffer: clicking just before cannon reload finishes fires on the ready frame. */
+  private _cannonBufferSec = 0;
   /** Per-frame click edges (set by mousedown, cleared each update) — quick
    *  clicks that down+up inside one frame still register once. */
   public frameLmb = false;
@@ -62,11 +66,14 @@ export class PlayerController {
   private _sniperZoom = false;
   private rmbZoomDownTime = 0;
   private rmbTurnedZoomOn = false;
-  private _pointerLocked = false;
+  private hasLock = false;
+  private lockPending = false;
+  private wantsGameplay = false;
   private inputEnabled = true;
   private _pointerLockBlocked = false;
-  private _engaged = false;
   private _keepEngagedOnUnlock = false;
+  private reducedMotion = false;
+  private readonly _reducedMotionMql: MediaQueryList | null;
   private pendingShellSlot: 0 | 1 | 'toggle' | null = null;
   private pendingFlare = false;
   private pendingTurretLockToggle = false;
@@ -133,12 +140,21 @@ export class PlayerController {
   private readonly _onPointerLockChange: () => void;
   private readonly _onPointerLockError: () => void;
   private readonly _onWindowBlur: () => void;
+  private readonly _onVisibilityChange: () => void;
+  private readonly _onReducedMotionChange: () => void;
 
   constructor(camera: Entity, canvas: HTMLElement) {
     this.camera = camera;
     this.canvas = canvas;
 
-    this._pointerLocked = document.pointerLockElement === this.canvas;
+    this.hasLock = document.pointerLockElement === this.canvas;
+    this._reducedMotionMql = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)')
+      : null;
+    this.reducedMotion = Boolean(this._reducedMotionMql?.matches);
+    this._onReducedMotionChange = () => {
+      this.reducedMotion = Boolean(this._reducedMotionMql?.matches);
+    };
 
     this._onKeyDown = (e: KeyboardEvent) => {
       if (!this.inputEnabled) return;
@@ -185,11 +201,21 @@ export class PlayerController {
           if (this.pointerLocked && !this.freeLooking && !this.droneMode) {
             this.pendingTurretLockToggle = true;
           }
+        } else if (e.code === 'KeyF') {
+          if (this.pointerLocked && !this.freeLooking && !this.droneMode) {
+            this._edgeKeyF = true;
+            this._cannonBufferSec = 0.12;
+          }
+        } else if (e.code === 'Space' || e.code === 'KeyC') {
+          if (this.pointerLocked && !this.freeLooking) {
+            this._edgeMG = true;
+          }
         } else if (e.code === 'Escape' || e.code === 'KeyP') {
-          if (this._pointerLocked) {
+          if (this.hasLock) {
             document.exitPointerLock?.();
           }
-          this._engaged = false;
+          this.wantsGameplay = false;
+          this.lockPending = false;
           this.clearHeldInput();
         }
       }
@@ -204,14 +230,14 @@ export class PlayerController {
       const targetEl = e.target as HTMLElement | null;
       const clickedInteractiveUI = Boolean(targetEl?.closest('button, a, .fcs-respawn-banner'));
 
-      if (!this._pointerLocked && !this._engaged) {
+      if (!this.hasLock && !this.wantsGameplay) {
         if (targetEl === this.canvas) {
-          this._engaged = true;
+          this.wantsGameplay = true;
           this.requestLock();
         }
         return;
       }
-      if (!this._pointerLocked && !clickedInteractiveUI) {
+      if (!this.hasLock && !clickedInteractiveUI) {
         this.requestLock();
       }
       this.lastDragX = e.clientX;
@@ -220,6 +246,7 @@ export class PlayerController {
       if (e.button === 0 && !clickedInteractiveUI) {
         this.mouseLeftDown = true;
         this._edgeLmb = true;
+        if (!this.droneMode) this._cannonBufferSec = 0.12;
       } else if (e.button === 2) {
         e.preventDefault();
         if (this.droneMode) {
@@ -253,10 +280,10 @@ export class PlayerController {
     this._onMouseMove = (e: MouseEvent) => {
       let dx = 0;
       let dy = 0;
-      if (this._pointerLocked) {
+      if (this.hasLock) {
         dx = e.movementX;
         dy = e.movementY;
-      } else if (this._engaged) {
+      } else if (this.wantsGameplay) {
         dx = e.movementX || (this.lastDragX !== null ? e.clientX - this.lastDragX : 0);
         dy = e.movementY || (this.lastDragY !== null ? e.clientY - this.lastDragY : 0);
         this.lastDragX = e.clientX;
@@ -278,9 +305,10 @@ export class PlayerController {
         return;
       }
 
-      // Scale mouse sensitivity naturally with active FOV so 2.8x sniper optic has crisp precision
+      // Scale mouse sensitivity smoothly with live interpolated FOV across zoom transitions
       const baseSens = 0.0021;
-      const fovScale = this._sniperZoom ? (this.sniperFovDeg / BASE_FOV_DEG) * 0.92 : 1.0;
+      const liveRatio = clamp(this.currentFovDeg / BASE_FOV_DEG, 0.06, 1.0);
+      const fovScale = liveRatio < 0.98 ? liveRatio * (0.92 + 0.08 * liveRatio) : 1.0;
       const sens = baseSens * fovScale * (this.aircraftControls ? AIRCRAFT_ROTATION_GAIN : 1);
 
       if (this.aircraftControls && this.keysDown.has('KeyR')) {
@@ -297,7 +325,7 @@ export class PlayerController {
 
     this._onWheel = (e: WheelEvent) => {
       if (!this.inputEnabled || e.ctrlKey || e.metaKey) return;
-      if (!this._pointerLocked && e.target !== this.canvas) return;
+      if (!this.hasLock && e.target !== this.canvas) return;
       e.preventDefault();
       if (this.freeLooking || this.droneMode) return;
       const delta = Math.sign(e.deltaY);
@@ -319,11 +347,12 @@ export class PlayerController {
     };
 
     this._onPointerLockChange = () => {
-      const wasLocked = this._pointerLocked;
-      this._pointerLocked = document.pointerLockElement === this.canvas;
-      if (this._pointerLocked) {
+      const wasLocked = this.hasLock;
+      this.hasLock = document.pointerLockElement === this.canvas;
+      this.lockPending = false;
+      if (this.hasLock) {
         this._pointerLockBlocked = false;
-        this._engaged = true;
+        this.wantsGameplay = true;
         document.body.style.cursor = 'none';
       } else {
         document.body.style.cursor = '';
@@ -331,7 +360,7 @@ export class PlayerController {
           if (this._keepEngagedOnUnlock) {
             this._keepEngagedOnUnlock = false;
           } else {
-            this._engaged = false;
+            this.wantsGameplay = false;
           }
           this.clearHeldInput();
         }
@@ -339,10 +368,22 @@ export class PlayerController {
     };
 
     this._onPointerLockError = () => {
-      this._pointerLockBlocked = true;
+      this.lockPending = false;
+      // Record transient failure for UX banner, without permanently blocking future retries
+      if (!this.hasLock) this._pointerLockBlocked = true;
     };
 
-    this._onWindowBlur = () => this.clearHeldInput();
+    this._onWindowBlur = () => {
+      this.lockPending = false;
+      this.clearHeldInput();
+    };
+
+    this._onVisibilityChange = () => {
+      if (document.hidden) {
+        this.lockPending = false;
+        this.clearHeldInput();
+      }
+    };
 
     window.addEventListener('keydown', this._onKeyDown);
     window.addEventListener('keyup', this._onKeyUp);
@@ -354,6 +395,8 @@ export class PlayerController {
     document.addEventListener('pointerlockchange', this._onPointerLockChange);
     document.addEventListener('pointerlockerror', this._onPointerLockError);
     window.addEventListener('blur', this._onWindowBlur);
+    document.addEventListener('visibilitychange', this._onVisibilityChange);
+    this._reducedMotionMql?.addEventListener?.('change', this._onReducedMotionChange);
   }
 
   public get cameraYaw(): number {
@@ -373,15 +416,19 @@ export class PlayerController {
   }
 
   public get pointerLocked(): boolean {
-    return this._pointerLocked || this._engaged;
+    return this.hasLock || this.wantsGameplay;
   }
 
   public get hasTruePointerLock(): boolean {
-    return this._pointerLocked;
+    return this.hasLock;
   }
 
   public get pointerLockBlockedByHost(): boolean {
     return this._pointerLockBlocked;
+  }
+
+  public get activeFovDeg(): number {
+    return this.currentFovDeg;
   }
 
   public get turretLockTarget(): TankEntity | null {
@@ -396,12 +443,14 @@ export class PlayerController {
   }
 
   public setEngaged(engaged: boolean): void {
-    this._engaged = engaged;
+    this.wantsGameplay = engaged;
+    if (!engaged) this.lockPending = false;
   }
 
   /** Releases browser pointer lock for in-battle UI (e.g. post-death Respawn Chooser) without pausing. */
   public unlockForUI(): void {
     this.clearHeldInput();
+    this.lockPending = false;
     if (document.pointerLockElement === this.canvas) {
       this._keepEngagedOnUnlock = true;
       document.exitPointerLock?.();
@@ -412,7 +461,8 @@ export class PlayerController {
     this.inputEnabled = enabled;
     this.clearHeldInput();
     if (!enabled) {
-      this._engaged = false;
+      this.wantsGameplay = false;
+      this.lockPending = false;
       this._sniperZoom = false;
     }
   }
@@ -422,6 +472,8 @@ export class PlayerController {
     this.flightPitchDelta = this.flightRollDelta = 0;
     this.mouseLeftDown = false;
     this._edgeLmb = this._edgeRmb = false;
+    this._edgeKeyF = this._edgeMG = false;
+    this._cannonBufferSec = 0;
     this._droneDX = this._droneDY = 0;
     this.pendingShellSlot = null;
     this.pendingFlare = false;
@@ -437,16 +489,30 @@ export class PlayerController {
   }
 
   public requestLock(): void {
-    if (document.pointerLockElement === this.canvas) return;
+    if (document.pointerLockElement === this.canvas || this.lockPending) return;
+    this._pointerLockBlocked = false;
+    this.lockPending = true;
     try {
       this.canvas.focus?.();
-      const maybePromise = this.canvas.requestPointerLock() as unknown as Promise<void> | undefined;
-      if (maybePromise && typeof maybePromise.catch === 'function') {
-        maybePromise.catch(() => {
-          this._pointerLockBlocked = true;
-        });
+      const maybePromise = this.canvas.requestPointerLock?.() as unknown as Promise<void> | undefined;
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(
+          () => {
+            this.lockPending = false;
+            this._pointerLockBlocked = false;
+          },
+          (err: unknown) => {
+            this.lockPending = false;
+            // Only flag host-blocked when pointer lock fails with a permanent policy error (not transient user abort)
+            const name = (err as { name?: string } | null)?.name ?? '';
+            if (name !== 'AbortError') this._pointerLockBlocked = true;
+          }
+        );
+      } else {
+        this.lockPending = false;
       }
     } catch {
+      this.lockPending = false;
       this._pointerLockBlocked = true;
     }
   }
@@ -479,8 +545,15 @@ export class PlayerController {
     this.flightPitchDelta = this.flightRollDelta = 0;
     this.frameLmb = this._edgeLmb;
     this.frameRmb = this._edgeRmb;
+    const edgeKeyF = this._edgeKeyF;
+    const edgeMG = this._edgeMG;
     this._edgeLmb = false;
     this._edgeRmb = false;
+    this._edgeKeyF = false;
+    this._edgeMG = false;
+    if (this._cannonBufferSec > 0) {
+      this._cannonBufferSec = Math.max(0, this._cannonBufferSec - safeDt);
+    }
 
     // First-frame or post-respawn teleport snap
     if (!this.initialized) {
@@ -593,7 +666,7 @@ export class PlayerController {
     this.shakeClock += safeDt * 38;
 
     this._finalCamPos.copy(this._baseCamPos);
-    const shakeAmt = this.trauma * this.trauma * (this._sniperZoom ? 0.32 : 1.0);
+    const shakeAmt = this.reducedMotion ? 0 : this.trauma * this.trauma * (this._sniperZoom ? 0.32 : 1.0);
 
     let shakePitch = 0;
     let shakeYaw = 0;
@@ -733,10 +806,14 @@ export class PlayerController {
     }
 
     const activeControl = this.pointerLocked && !freeLook;
-    this.intent.fireCannon =
-      activeControl && (this.mouseLeftDown || this.frameLmb || this.keysDown.has('KeyF'));
+    const directCannon = this.mouseLeftDown || this.frameLmb || edgeKeyF || this.keysDown.has('KeyF');
+    const bufferedCannon = this._cannonBufferSec > 0 && playerTank.cannonCooldown <= 0.01;
+    this.intent.fireCannon = activeControl && (directCannon || bufferedCannon);
+    if (this.intent.fireCannon && playerTank.cannonCooldown <= 0.01) {
+      this._cannonBufferSec = 0;
+    }
     this.intent.fireMG =
-      activeControl && (this.keysDown.has('Space') || this.keysDown.has('KeyC'));
+      activeControl && (this.keysDown.has('Space') || this.keysDown.has('KeyC') || edgeMG);
     this.intent.deployFlare = activeControl && this.pendingFlare;
     this.pendingFlare = false;
 
@@ -1050,5 +1127,8 @@ export class PlayerController {
     document.removeEventListener('pointerlockchange', this._onPointerLockChange);
     document.removeEventListener('pointerlockerror', this._onPointerLockError);
     window.removeEventListener('blur', this._onWindowBlur);
+    document.removeEventListener('visibilitychange', this._onVisibilityChange);
+    this._reducedMotionMql?.removeEventListener?.('change', this._onReducedMotionChange);
+    document.body.style.cursor = '';
   }
 }

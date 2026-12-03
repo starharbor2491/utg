@@ -254,6 +254,10 @@ export interface XRayModuleHitEntry {
 }
 
 export interface ShellHitXRayReport {
+  /** Victim entity id (prevents harmless MG plinks on another target from overwriting an active cannon card). */
+  victimId?: string;
+  /** Victim vehicle class for class-appropriate X-ray wireframe rendering. */
+  vehicleClass?: VehicleClass;
   armorZone: string;
   /** Shell defeated the effective armour on the entry face (internal damage possible). */
   penetrated: boolean;
@@ -537,6 +541,8 @@ export interface HUDTelemetry {
   awaitingRespawnDeploy?: boolean;
   /** Vehicle currently selected in the post-death respawn vehicle chooser. */
   selectedRespawnClass?: VehicleClass;
+  /** True while inside an active 1v1 duel (automatic timed respawn rather than manual Deploy button). */
+  inDuel?: boolean;
 
   /** World azimuth (radians) where the most recent enemy hit came from, with fade 0..1 */
   incomingDamageArc: {

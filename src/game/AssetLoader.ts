@@ -129,7 +129,10 @@ async function initializeDecoders(): Promise<void> {
     basisInitialize(js && wasm
       ? { glueUrl: js, wasmUrl: wasm }
       : { glueUrl: './decoders/pc-basis/basis.wasm.js', wasmUrl: './decoders/pc-basis/basis.wasm.wasm' });
-  })();
+  })().catch((err) => {
+    decodersReady = null;
+    throw err;
+  });
   return decodersReady;
 }
 

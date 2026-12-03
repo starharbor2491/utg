@@ -183,16 +183,31 @@ function normalizedMeshGeo(mi: MeshInstance, transform: Mat4): Geo {
   return g.applyMatrix(transform);
 }
 
-function supportContacts(entries: BakedEntry[], center: Vec3): Float32Array {
-  const maxPts = 20;
+function supportContacts(entries: BakedEntry[]): Float32Array {
+  const maxPts = 36;
   const pts: number[] = [];
-  // Fibonacci directions give a compact deduplicated convex support set (<= 20 points).
+  // Prioritise bottom & corner octant directions first so hull base corners are never truncated,
+  // then fill remaining convex support extremes with Fibonacci sphere directions.
+  // Entries are already centred on their bounding-box origin by bakePart().
+  const sampleDirs: [number, number, number][] = [
+    [0, -1, 0],
+    [-1, -1, -1], [1, -1, -1], [-1, -1, 1], [1, -1, 1],
+    [-0.5, -1, -1], [0.5, -1, -1], [-0.5, -1, 1], [0.5, -1, 1],
+    [-1, -0.35, -1], [1, -0.35, -1], [-1, -0.35, 1], [1, -0.35, 1],
+    [-1, 1, -1], [1, 1, -1], [-1, 1, 1], [1, 1, 1],
+    [0, 1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1],
+  ];
   const golden = Math.PI * (3 - Math.sqrt(5));
-  const dirs = 32;
+  const fibDirs = 24;
+  for (let i = 0; i < fibDirs; i++) {
+    const y = -1 + 2 * (i + 0.5) / fibDirs;
+    const r = Math.sqrt(Math.max(0, 1 - y * y));
+    const a = i * golden;
+    sampleDirs.push([Math.cos(a) * r, y, Math.sin(a) * r]);
+  }
   const tolSq = 0.08 * 0.08;
-  for (let i = 0; i < dirs && pts.length < maxPts * 3; i++) {
-    const y = 1 - 2 * (i + 0.5) / dirs, r = Math.sqrt(Math.max(0, 1 - y * y)), a = i * golden;
-    const dx = Math.cos(a) * r, dy = y, dz = Math.sin(a) * r;
+  for (let i = 0; i < sampleDirs.length && pts.length < maxPts * 3; i++) {
+    const [dx, dy, dz] = sampleDirs[i];
     let best = -Infinity, bx = 0, by = 0, bz = 0;
     for (const e of entries) {
       const p = e.geo.positions;
@@ -201,13 +216,13 @@ function supportContacts(entries: BakedEntry[], center: Vec3): Float32Array {
         if (dot > best) { best = dot; bx = p[j]; by = p[j + 1]; bz = p[j + 2]; }
       }
     }
-    const lx = bx - center.x, ly = by - center.y, lz = bz - center.z;
+    if (best === -Infinity) continue;
     let dup = false;
     for (let k = 0; k < pts.length; k += 3) {
-      const ex = pts[k] - lx, ey = pts[k + 1] - ly, ez = pts[k + 2] - lz;
+      const ex = pts[k] - bx, ey = pts[k + 1] - by, ez = pts[k + 2] - bz;
       if (ex * ex + ey * ey + ez * ez < tolSq) { dup = true; break; }
     }
-    if (!dup) pts.push(lx, ly, lz);
+    if (!dup) pts.push(bx, by, bz);
   }
   return new Float32Array(pts);
 }
@@ -231,7 +246,7 @@ function bakePart(meshes: MeshInstance[], spaceWorldInv: Mat4): BakedPart {
   if (box.isEmpty()) box.set(new Vec3(-0.5, 0, -0.5), new Vec3(0.5, 1, 0.5));
   const center = box.getCenter(new Vec3()), half = box.getSize(new Vec3()).mulScalar(0.5);
   for (const e of entries) e.geo.translate(-center.x, -center.y, -center.z);
-  return { entries, box, center, half, contacts: supportContacts(entries, center) };
+  return { entries, box, center, half, contacts: supportContacts(entries) };
 }
 
 function bakeBoundsOnly(meshes: MeshInstance[], inv: Mat4, out: Box3): void {
@@ -419,6 +434,10 @@ export class DestructionManager {
       for (const body of [wreck.hullBody, wreck.turretBody]) {
         if (!body?.active || body.pos.distance(point) >= radius) continue;
         const d = body.pos.distance(point);
+        if (body === wreck.hullBody && wreck.obstacle) {
+          this.world.removeObstacle(wreck.obstacle);
+          wreck.obstacle = null;
+        }
         body.asleep = false; body.sleepTimer = 0;
         _t1.sub2(body.pos, point); if (_t1.lengthSq() < 1e-4) _t1.set(0, 0, 1); else _t1.normalize();
         const fall = 1 - d / radius;
@@ -605,9 +624,10 @@ export class DestructionManager {
       makeMeshes(geo.turret, turretHit, wreck.turretNode);
       if (launch) wreck.group.addChild(wreck.turretNode);
       else {
+        const hullUncenter = new Mat4().setTranslate(-geo.hull.center.x, -geo.hull.center.y, -geo.hull.center.z);
         const droop = new Quat().setFromEulerAngles(0.14 * 180 / Math.PI, 0, 0);
         const recenter = new Mat4().setTranslate(geo.turret.center.x, geo.turret.center.y, geo.turret.center.z);
-        _m2.copy(geo.turretRestRel).mul(new Mat4().setTRS(Vec3.ZERO, droop, Vec3.ONE)).mul(recenter);
+        _m2.copy(hullUncenter).mul(geo.turretRestRel).mul(new Mat4().setTRS(Vec3.ZERO, droop, Vec3.ONE)).mul(recenter);
         const p = new Vec3(), q = new Quat(), s = new Vec3(); decomposeMat(_m2, p, q, s);
         wreck.turretNode.setLocalPosition(p); wreck.turretNode.setLocalRotation(q); wreck.turretNode.setLocalScale(s);
         wreck.hullNode.addChild(wreck.turretNode);

@@ -21,6 +21,11 @@ export interface HUDCallbacks {
   onDuelRequest?: (host: boolean, code: string) => void;
   onDuelLeave?: () => void;
   onDuelReady?: () => void;
+  onAudioMuteToggle?: (muted: boolean) => void;
+  onAudioVolumeChange?: (volume: number) => void;
+  onUiClick?: () => void;
+  initialAudioMuted?: boolean;
+  initialAudioVolume?: number;
 }
 
 interface FeedSlot {
@@ -173,8 +178,11 @@ export class HUD {
   private lastBoreRangeStr = '';
   private lastBoreState: 'ready' | 'locked' | 'reloading' = 'ready';
   private lastSniperActive = false;
+  private lastOpticZoomStr = '';
   private lastLrfStr = '';
   private lastLrfSubStr = '';
+  private sdConfirmArmed = false;
+  private sdConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   private lastHpStr = '';
   private lastSpeedStr = '';
   private lastSpeedUnit = '';
@@ -191,6 +199,7 @@ export class HUD {
   // Fullscreen vignette & sniper optic refs
   private readonly damageVignetteEl: HTMLDivElement;
   private readonly sniperOverlayEl: HTMLDivElement;
+  private readonly sniperZoomTagEl: HTMLDivElement;
   private readonly sniperDropPipEl: SVGGElement;
   private readonly sniperLrfValEl: HTMLSpanElement;
   private readonly sniperLrfSubEl: HTMLSpanElement;
@@ -303,9 +312,10 @@ export class HUD {
     this.damageVignetteEl.className = 'fcs-damage-vignette';
     this.root.appendChild(this.damageVignetteEl);
 
-    // 2. Gunner 2.8x Sniper Optic Layer
+    // 2. Gunner Dynamic-Zoom Sniper Optic Layer
     const sniper = this.buildSniperOpticLayer();
     this.sniperOverlayEl = sniper.overlay;
+    this.sniperZoomTagEl = sniper.zoomTag;
     this.sniperDropPipEl = sniper.dropPip;
     this.sniperLrfValEl = sniper.lrfVal;
     this.sniperLrfSubEl = sniper.lrfSub;
@@ -543,7 +553,18 @@ export class HUD {
     if (visible && this.hasDeployed && !this.engageBtnEl.disabled && !this.briefingBackdropEl.contains(document.activeElement)) {
       this.engageBtnEl.focus({ preventScroll: true });
     }
+    if (!visible) this.resetSelfDestructConfirm();
     this.selfDestructBtnEl.hidden = !this.hasDeployed || this.roomState === 'closed' || (this.mode === 'duel' && !this.duelBattle);
+  }
+
+  private resetSelfDestructConfirm(): void {
+    this.sdConfirmArmed = false;
+    if (this.sdConfirmTimer !== null) {
+      clearTimeout(this.sdConfirmTimer);
+      this.sdConfirmTimer = null;
+    }
+    this.selfDestructBtnEl.classList.remove('is-confirming');
+    this.selfDestructBtnEl.textContent = 'Self-destruct';
   }
 
   private radarAccum = 0;
@@ -730,6 +751,13 @@ export class HUD {
     }
 
     if (sniperActive) {
+      const liveFovDeg = Math.max(1, (t.cameraFovRad || 58 * DEG_TO_RAD) * RAD_TO_DEG);
+      const zoomStr = `${(58 / liveFovDeg).toFixed(1)}×`;
+      if (zoomStr !== this.lastOpticZoomStr) {
+        this.lastOpticZoomStr = zoomStr;
+        this.sniperZoomTagEl.textContent = zoomStr;
+      }
+
       const rng = clamp(t.gunnerBore.rangeMeters, 0, 9999);
       const lrfStr = `${Math.round(rng)} m`;
       if (lrfStr !== this.lastLrfStr) {
@@ -784,7 +812,7 @@ export class HUD {
           this.hitResultEl.textContent = t.hitResultText;
         }
         const bx = t.gunnerBore.visible ? t.gunnerBore.x : window.innerWidth * 0.5;
-        const by = (t.gunnerBore.visible ? t.gunnerBore.y : window.innerHeight * 0.5) + 30;
+        const by = (t.gunnerBore.visible ? t.gunnerBore.y : window.innerHeight * 0.5) + 54;
         this.hitResultEl.style.opacity = (hi * 0.95).toFixed(2);
         this.hitResultEl.style.transform = `translate3d(${bx.toFixed(1)}px, ${by.toFixed(1)}px, 0) translate(-50%, -50%)`;
       } else {
@@ -1149,7 +1177,11 @@ export class HUD {
       const fLeft = t.flaresLeft ?? 0;
       const fCd = t.flareCooldownSec ?? 0;
       const cooling = fCd > 0.05 || fLeft <= 0;
-      const fStr = fCd > 0.05 ? `${fLeft}/${fMax} · ${fCd.toFixed(1)} s` : `${fLeft}/${fMax} · Ready`;
+      const fStr = fLeft <= 0
+        ? 'EMPTY · RECHARGING'
+        : fCd > 0.05
+          ? `${fLeft}/${fMax} · ${fCd.toFixed(1)} s`
+          : `${fLeft}/${fMax} · Ready`;
       if (fStr !== this.lastFlareStr) {
         this.lastFlareStr = fStr;
         this.flareValEl.textContent = fStr;
@@ -1763,6 +1795,10 @@ export class HUD {
         this.maxObservedRespawn = Math.max(3.0, t.respawnRemaining);
         this.respawnSelectedClass = t.selectedRespawnClass ?? t.vehicleClass;
         this.syncRespawnPickerSelection();
+        if (!t.inDuel) {
+          const selectedBtn = this.respawnVehicleBtns.get(this.respawnSelectedClass) ?? this.respawnDeployBtnEl;
+          selectedBtn.focus({ preventScroll: true });
+        }
       }
     }
 
@@ -1771,8 +1807,13 @@ export class HUD {
       if (rem > this.maxObservedRespawn) {
         this.maxObservedRespawn = rem;
       }
-      const canDeploy = Boolean(t.awaitingRespawnDeploy || rem <= 0.05);
-      const secText = canDeploy ? 'Ready to deploy' : `Ready in ${rem.toFixed(1)} s`;
+      const inDuel = Boolean(t.inDuel);
+      const canDeploy = !inDuel && Boolean(t.awaitingRespawnDeploy || rem <= 0.01);
+      const secText = inDuel
+        ? `Respawning in ${rem.toFixed(1)} s`
+        : canDeploy
+          ? 'Ready to deploy'
+          : `Ready in ${rem.toFixed(1)} s`;
       if (this.respawnSecEl.textContent !== secText) this.respawnSecEl.textContent = secText;
       if (this.respawnReasonEl) {
         const rsn = t.deathReason ?? '';
@@ -1781,11 +1822,19 @@ export class HUD {
       const progress = canDeploy ? 1 : clamp01(1 - rem / Math.max(0.1, this.maxObservedRespawn));
       this.respawnBarFillEl.style.width = `${(progress * 100).toFixed(1)}%`;
 
-      const wantDisabled = !canDeploy;
+      const wasDisabled = this.respawnDeployBtnEl.disabled;
+      const wantDisabled = inDuel || !canDeploy;
       if (this.respawnDeployBtnEl.disabled !== wantDisabled) {
         this.respawnDeployBtnEl.disabled = wantDisabled;
+        if (wasDisabled && !wantDisabled && !this.respawnBannerEl.contains(document.activeElement)) {
+          this.respawnDeployBtnEl.focus({ preventScroll: true });
+        }
       }
-      const btnText = canDeploy ? 'Deploy' : `Ready in ${rem.toFixed(1)} s`;
+      const btnText = inDuel
+        ? `Auto-respawn in ${rem.toFixed(1)} s`
+        : canDeploy
+          ? 'Deploy'
+          : `Ready in ${rem.toFixed(1)} s`;
       if (this.respawnDeployBtnEl.textContent !== btnText) {
         this.respawnDeployBtnEl.textContent = btnText;
       }
@@ -1804,6 +1853,7 @@ export class HUD {
 
   private buildSniperOpticLayer(): {
     overlay: HTMLDivElement;
+    zoomTag: HTMLDivElement;
     dropPip: SVGGElement;
     lrfVal: HTMLSpanElement;
     lrfSub: HTMLSpanElement;
@@ -1876,7 +1926,7 @@ export class HUD {
 
     const topTag = document.createElement('div');
     topTag.className = 'fcs-sniper-top-tag';
-    topTag.textContent = '2.8×';
+    topTag.textContent = '2.6×';
     overlay.appendChild(topTag);
 
     const lrfBox = document.createElement('div');
@@ -1890,7 +1940,7 @@ export class HUD {
     lrfBox.append(lrfVal, lrfSub);
     overlay.appendChild(lrfBox);
 
-    return { overlay, dropPip, lrfVal, lrfSub };
+    return { overlay, zoomTag: topTag, dropPip, lrfVal, lrfSub };
   }
 
   private buildReticleLayer(): {
@@ -2724,6 +2774,9 @@ export class HUD {
     touchReminder.className = 'fcs-touch-notice fcs-touch-reminder';
     touchReminder.textContent = 'Keyboard and mouse required for battle.';
     if (matchMedia('(pointer: coarse)').matches) engageBtn.setAttribute('aria-describedby', touchNotice.id);
+    const settingsBar = document.createElement('div');
+    settingsBar.className = 'fcs-settings-bar';
+
     const hudSize = document.createElement('label');
     hudSize.className = 'fcs-hud-setting';
     hudSize.innerHTML = 'HUD size <select><option value="standard">Standard</option><option value="large">Large</option></select>';
@@ -2733,8 +2786,47 @@ export class HUD {
     size.addEventListener('change', () => {
       this.root.dataset.hudSize = size.value;
       this.syncCanvasHiDPI();
+      this.callbacks.onUiClick?.();
       try { localStorage.setItem('utg-hud-size', size.value); } catch { /* Still apply for this session. */ }
     });
+
+    const audioSetting = document.createElement('div');
+    audioSetting.className = 'fcs-audio-setting';
+    let audioMuted = Boolean(this.callbacks.initialAudioMuted);
+    const initVol = Math.round(clamp(this.callbacks.initialAudioVolume ?? 0.65, 0, 1) * 100);
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = 'fcs-audio-mute-btn';
+    muteBtn.setAttribute('aria-pressed', String(audioMuted));
+    muteBtn.textContent = audioMuted ? 'Sound: Off' : 'Sound: On';
+    const volSlider = document.createElement('input');
+    volSlider.type = 'range';
+    volSlider.min = '0';
+    volSlider.max = '100';
+    volSlider.step = '5';
+    volSlider.value = String(initVol);
+    volSlider.setAttribute('aria-label', 'Sound volume');
+    volSlider.className = 'fcs-audio-vol';
+    muteBtn.addEventListener('click', () => {
+      audioMuted = !audioMuted;
+      muteBtn.setAttribute('aria-pressed', String(audioMuted));
+      muteBtn.textContent = audioMuted ? 'Sound: Off' : 'Sound: On';
+      this.callbacks.onAudioMuteToggle?.(audioMuted);
+      if (!audioMuted) this.callbacks.onUiClick?.();
+    });
+    volSlider.addEventListener('input', () => {
+      const v = clamp(Number(volSlider.value) / 100, 0, 1);
+      if (v > 0 && audioMuted) {
+        audioMuted = false;
+        muteBtn.setAttribute('aria-pressed', 'false');
+        muteBtn.textContent = 'Sound: On';
+        this.callbacks.onAudioMuteToggle?.(false);
+      }
+      this.callbacks.onAudioVolumeChange?.(v);
+    });
+    audioSetting.append(muteBtn, volSlider);
+    settingsBar.append(hudSize, audioSetting);
+
     this.readyStatus.className = 'fcs-readiness';
     this.readyStatus.hidden = true;
     this.readyStatus.setAttribute('role', 'status');
@@ -2744,6 +2836,16 @@ export class HUD {
     selfDestructBtn.textContent = 'Self-destruct';
     selfDestructBtn.hidden = true;
     selfDestructBtn.addEventListener('click', () => {
+      if (!this.sdConfirmArmed) {
+        this.sdConfirmArmed = true;
+        selfDestructBtn.classList.add('is-confirming');
+        selfDestructBtn.textContent = 'Confirm self-destruct?';
+        this.callbacks.onUiClick?.();
+        if (this.sdConfirmTimer !== null) clearTimeout(this.sdConfirmTimer);
+        this.sdConfirmTimer = setTimeout(() => this.resetSelfDestructConfirm(), 4000);
+        return;
+      }
+      this.resetSelfDestructConfirm();
       this.callbacks.onSelfDestruct?.();
     });
     footer.append(changeNote, touchReminder, this.readyStatus, selfDestructBtn, engageBtn);
@@ -2751,7 +2853,7 @@ export class HUD {
     controls.className = 'fcs-controls-drawer';
     controls.innerHTML = '<summary>Controls & credits</summary>';
     controls.append(kbSection, modelCredit);
-    modal.append(head, modes, teamPicker, sub, touchNotice, room, board, footer, hudSize, controls);
+    modal.append(head, modes, teamPicker, sub, touchNotice, room, board, footer, settingsBar, controls);
     backdrop.append(modal, preview);
 
     return {

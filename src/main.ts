@@ -25,7 +25,7 @@ import {
   transformDirection,
   Vec3,
 } from './game/engine/math';
-import { setVisible, worldBounds } from './game/engine/scene';
+import { group, setVisible, worldBounds } from './game/engine/scene';
 import type { InstancedMesh } from './game/engine/instancing';
 
 import { disposeRig, instantiateTankRig, loadAllGameAssets } from './game/AssetLoader';
@@ -42,6 +42,7 @@ import { DRONE_BELT, DroneManager, type PilotInput } from './game/Drone';
 import { DUEL_CLASSES, DuelRoom, makeCode, numberPacket } from './game/Duel';
 import { HUD } from './game/HUD';
 import { HitCam } from './game/HitCam';
+import { SoundEngine } from './game/Audio';
 import { auditThreeObject, type AuditIssue } from './game/SceneAudit';
 import type {
   DamageEvent,
@@ -262,28 +263,48 @@ async function bootstrap(): Promise<void> {
   let leaveRoomFn: (() => void) | null = null;
   let room: DuelRoom | null = null;
 
+  const sound = new SoundEngine();
+  const unlockSound = () => sound.unlock();
+  window.addEventListener('pointerdown', unlockSound, { once: true });
+  window.addEventListener('keydown', unlockSound, { once: true });
+
   const hud = new HUD(hudRoot, {
     onEngageClick: () => {
+      sound.unlock();
+      sound.playUiClick();
       if (!controllerRef) return;
       controllerRef.setEngaged(true);
       controllerRef.requestLock();
       hud.setBriefingVisible(false);
     },
     onSelectVehicleClass: (cls) => {
+      sound.unlock();
+      sound.playUiClick();
       swapPlayerClassFn?.(cls);
     },
     onRespawnDeployClick: (cls) => {
+      sound.unlock();
+      sound.playUiClick();
       respawnDeployFn?.(cls);
     },
     onSelectTeamSize: (size) => {
+      sound.unlock();
+      sound.playUiClick();
       setTeamSizeFn?.(size);
     },
     onSelfDestruct: () => {
+      sound.unlock();
+      sound.playUiClick();
       selfDestructFn?.();
     },
-    onDuelRequest: (host, code) => startRoomFn?.(host, code),
-    onDuelLeave: () => leaveRoomFn?.(),
-    onDuelReady: () => room?.toggleReady(),
+    onDuelRequest: (host, code) => { sound.unlock(); sound.playUiClick(); startRoomFn?.(host, code); },
+    onDuelLeave: () => { sound.unlock(); sound.playUiClick(); leaveRoomFn?.(); },
+    onDuelReady: () => { sound.unlock(); sound.playUiClick(); room?.toggleReady(); },
+    onAudioMuteToggle: (muted) => { sound.unlock(); sound.setMuted(muted); },
+    onAudioVolumeChange: (vol) => { sound.unlock(); sound.setVolume(vol); },
+    onUiClick: () => { sound.unlock(); sound.playUiClick(); },
+    initialAudioMuted: sound.muted,
+    initialAudioVolume: sound.volume,
   });
 
   const markerLayer = document.createElement('div');
@@ -521,9 +542,11 @@ async function bootstrap(): Promise<void> {
       xrayFlashCount++;
       hitCam.showHit(ev.xrayReport);
     }
+    const camDist = camera.getPosition().distance(ev.hitPoint);
     if (killedNow) {
       // Heavy kills jolt nearby sleeping wreck bodies back to life
       destruction.applyBlast(ev.hitPoint, ev.weapon === 'cannon' ? 7 : 3, 14);
+      sound.playExplosion(ev.weapon === 'cannon' ? 1.35 : 0.95, camDist);
     }
     if (!victim.isHuman) {
       botAI.notifyDamaged(victim.id, attacker?.id ?? null);
@@ -549,6 +572,13 @@ async function bootstrap(): Promise<void> {
         }
         hitResultTimer = 1.2;
       }
+      if (xr?.ricochet) {
+        sound.playRicochet();
+      } else if (xr?.penetrated || killedNow) {
+        sound.playPenetration(killedNow);
+      } else if (ev.weapon === 'cannon') {
+        sound.playRicochet();
+      }
       if (killedNow) {
         kills++;
         hitMarkerKind = 'kill';
@@ -568,15 +598,33 @@ async function bootstrap(): Promise<void> {
         incomingDamageTimer = 1.1;
       }
       controller.addShake(ev.weapon === 'cannon' ? 0.2 : 0.025);
+      if (ev.weapon === 'cannon') {
+        sound.playExplosion(0.95, 0);
+      } else if (ev.xrayReport?.ricochet) {
+        sound.playRicochet();
+      }
       if (killedNow) {
         deaths++;
       }
     }
     if (!replica && duelActive && room?.host) {
       const xr = ev.xrayReport;
-      room.send([3, attacker ? Number(attacker.team === 'red') : -1, Number(victim.team === 'red'),
-        Number(ev.weapon === 'mg'), Number(killedNow), ev.hitPoint.x, ev.hitPoint.y, ev.hitPoint.z,
-        xr?.penetrated ? 1 : xr?.ricochet ? 2 : 0]);
+      const eLoc = xr?.entryLocal ?? [0, 1.2, 0];
+      const pLoc = xr?.penEndLocal ?? eLoc;
+      const dLoc = xr?.dirLocal ?? [0, 0, 1];
+      room.send([
+        3,
+        attacker ? Number(attacker.team === 'red') : -1,
+        Number(victim.team === 'red'),
+        Number(ev.weapon === 'mg'),
+        Number(killedNow),
+        ev.hitPoint.x, ev.hitPoint.y, ev.hitPoint.z,
+        xr?.penetrated ? 1 : xr?.ricochet ? 2 : 0,
+        eLoc[0], eLoc[1], eLoc[2],
+        pLoc[0], pLoc[1], pLoc[2],
+        dLoc[0], dLoc[1], dLoc[2],
+        victim.crewAlive, victim.crewTotal,
+      ], killedNow);
     }
   };
 
@@ -701,6 +749,9 @@ async function bootstrap(): Promise<void> {
     onFireCannon: (shooter: Tank, pos: Vec3, dir: Vec3, shell: ShellSpec, guideTarget?: TankEntity | null) => {
       ballistics.fireCannon(shooter, pos, dir, shell, guideTarget);
       sendShot(shooter, pos, dir, false, shell === shooter.stats.shells[1] ? 1 : 0, !!guideTarget);
+      const dist = shooter === match.human ? 0 : camera.getPosition().distance(pos);
+      if (shell.rocket) sound.playRocket(dist);
+      else sound.playCannon(shooter.stats.vehicleClass === 'heavy', dist);
       if (shooter === match.human) {
         controller.addShake(shooter.stats.vehicleClass === 'heavy' ? 0.52 : 0.34);
       }
@@ -708,6 +759,11 @@ async function bootstrap(): Promise<void> {
     onFireMG: (shooter: Tank, pos: Vec3, dir: Vec3, beltSpec?: ShellSpec) => {
       ballistics.fireCoaxMG(shooter, pos, dir, beltSpec);
       sendShot(shooter, pos, dir, true, !beltSpec ? -1 : beltSpec === shooter.stats.shells[1] ? 1 : 0);
+      const dist = shooter === match.human ? 0 : camera.getPosition().distance(pos);
+      const cal = shooter.stats.vehicleClass === 'f22' || shooter.stats.vehicleClass === 'littlebird'
+        ? 'vulcan'
+        : beltSpec ? 'auto' : 'light';
+      sound.playMG(cal, dist);
       if (shooter === match.human && beltSpec) {
         controller.addShake(0.035);
       }
@@ -723,11 +779,13 @@ async function bootstrap(): Promise<void> {
     },
     onDeployFlare: (tank: Tank) => {
       effects.spawnFlareBurst(tank.position, tank.velocity, tank.hullYaw, tank.team, tank.stats.drive === 'air');
+      if (tank === match.human) sound.playFlare();
       if (duelActive && room?.host) room.send([5, Number(tank.team === 'red')], true);
     },
     onCrashExplosion: (pos: Vec3) => {
       effects.spawnExplosion(pos, _projScratch.set(0, 1, 0), 1.45, 'tank_kill');
       destruction.applyBlast(pos, 7, 14);
+      sound.playExplosion(1.45, camera.getPosition().distance(pos));
     },
   };
 
@@ -793,22 +851,64 @@ async function bootstrap(): Promise<void> {
       const shooter = match.tanks[data[1] === 0 ? 1 : 0], target = match.tanks[data[1] === 0 ? 0 : 1];
       netPos.set(data[4], data[5], data[6]); netDir.set(data[7], data[8], data[9]);
       const spec = data[3] === 2 ? DRONE_BELT : data[3] < 0 ? undefined : shooter.stats.shells[data[3] === 1 ? 1 : 0];
-      if (data[2] === 1) ballistics.fireCoaxMG(shooter, netPos, netDir, spec);
-      else if (spec?.muzzleSpeed) ballistics.fireCannon(shooter, netPos, netDir, spec, data[10] === 1 ? target : null);
-    } else if (duelBattle && data[0] === 3 && numberPacket(data, 9)) {
+      const dist = shooter === match.human ? 0 : camera.getPosition().distance(netPos);
+      if (data[2] === 1) {
+        ballistics.fireCoaxMG(shooter, netPos, netDir, spec);
+        sound.playMG(spec ? 'auto' : 'light', dist);
+      } else if (spec?.muzzleSpeed) {
+        ballistics.fireCannon(shooter, netPos, netDir, spec, data[10] === 1 ? target : null);
+        if (spec.rocket) sound.playRocket(dist);
+        else sound.playCannon(shooter.stats.vehicleClass === 'heavy', dist);
+      }
+    } else if (duelBattle && data[0] === 3 && (numberPacket(data, 20) || numberPacket(data, 9))) {
       const victim = match.tanks[data[2] === 0 ? 1 : 0];
       const attacker = data[1] < 0 ? null : match.tanks[data[1] === 0 ? 1 : 0];
-      handleDamage({ victim, attacker, weapon: data[3] ? 'mg' : 'cannon', killed: data[4] === 1,
-        amount: 0, hitPoint: netPos.set(data[5], data[6], data[7]) }, true);
+      const isMg = data[3] === 1;
+      const killed = data[4] === 1;
+      const penetrated = data[8] === 1;
+      const ricochet = data[8] === 2;
+      const hasSummary = data.length === 20;
+      const xrayReport = attacker === match.human && victim && (!isMg || penetrated || ricochet || killed)
+        ? {
+            victimId: victim.id,
+            vehicleClass: victim.stats.vehicleClass,
+            armorZone: ricochet ? 'ARMOR (RICOCHET)' : 'HULL',
+            penetrated,
+            ricochet,
+            killed,
+            killReason: killed ? 'TARGET DESTROYED' : null,
+            weapon: (isMg ? 'mg' : 'cannon') as 'mg' | 'cannon',
+            entryLocal: (hasSummary ? [data[9], data[10], data[11]] : [0, 1.2, 0]) as [number, number, number],
+            penEndLocal: (hasSummary ? [data[12], data[13], data[14]] : [0, 1.2, 0]) as [number, number, number],
+            dirLocal: (hasSummary ? [data[15], data[16], data[17]] : [0, 0, 1]) as [number, number, number],
+            turretRelYaw: victim.turretRelYaw,
+            spallRays: [],
+            hitModules: [],
+            allModuleStates: {} as NonNullable<DamageEvent['xrayReport']>['allModuleStates'],
+            crewAlive: hasSummary ? Math.max(0, Math.round(data[18])) : victim.crewAlive,
+            crewTotal: hasSummary ? Math.max(1, Math.round(data[19])) : victim.crewTotal,
+          }
+        : null;
+      handleDamage({
+        victim, attacker, weapon: isMg ? 'mg' : 'cannon', killed,
+        amount: 0, hitPoint: netPos.set(data[5], data[6], data[7]), xrayReport,
+      }, true);
+      if (killed && attacker && victim && attacker.team !== victim.team) {
+        const accent = attacker === match.human ? 'kill' : victim === match.human ? 'death' : 'info';
+        match.pushFeed(`${attacker.callsign} destroyed ${victim.callsign}`, accent, attacker, victim);
+      }
       if (attacker === match.human) {
-        hitResultText = data[8] === 1 ? 'PENETRATION' : data[3] ? 'TARGET HIT' : data[8] === 2 ? 'RICOCHET' : 'NO PENETRATION';
+        hitResultText = penetrated ? 'PENETRATION' : isMg ? 'TARGET HIT' : ricochet ? 'RICOCHET' : 'NO PENETRATION';
         hitResultTimer = 1.2;
       }
     } else if (data[0] === 4 && numberPacket(data, 2) && duelObstacles[data[1]]) {
       world.damageObstacle(duelObstacles[data[1]], 100000);
     } else if (duelBattle && data[0] === 5 && numberPacket(data, 2)) {
       const src = match.tanks[data[1] === 0 ? 1 : 0];
-      if (src) effects.spawnFlareBurst(src.position, src.velocity, src.hullYaw, src.team, src.stats.drive === 'air');
+      if (src) {
+        effects.spawnFlareBurst(src.position, src.velocity, src.hullYaw, src.team, src.stats.drive === 'air');
+        if (src === match.human) sound.playFlare();
+      }
     }
   };
 
@@ -1212,9 +1312,16 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  const FIXED_DT = 1 / 60;
+  const MAX_SIM_STEPS = 6;
+  let simAccum = 0;
+  let duelMenuAccum = 0;
+
   // Keep the hosted battle moving when the host switches tabs, without rendering.
   window.setInterval(() => {
-    if (duelBattle && room?.host && document.hidden) stepSimulation(0.05);
+    if (duelBattle && room?.host && document.hidden) {
+      for (let k = 0; k < 3; k++) stepSimulation(FIXED_DT);
+    }
   }, 50);
 
   let lastDuelFrame = performance.now();
@@ -1225,18 +1332,27 @@ async function bootstrap(): Promise<void> {
     // Zero GPU burn when browser tab is hidden/minimized!
     if (document.hidden) {
       lastDuelFrame = lastFrameTime = now;
+      simAccum = 0;
+      duelMenuAccum = 0;
       return;
     }
 
     const isDeployed = controller.pointerLocked || forceHideBriefing;
     if (duelBattle && !isDeployed) {
-      // Keep duel simulation at play cadence without rendering the open menu at 60 Hz.
-      const elapsed = now - lastDuelFrame;
-      if (elapsed >= 15.6) {
-        stepSimulation(Math.min(elapsed * .001, .05));
-        lastDuelFrame = now - (elapsed % 15.6);
+      // Keep duel simulation at fixed 60 Hz cadence without rendering the open menu at 60 Hz.
+      const elapsedSec = Math.min(Math.max((now - lastDuelFrame) * 0.001, 0), 0.1);
+      lastDuelFrame = now;
+      duelMenuAccum = Math.min(duelMenuAccum + elapsedSec, FIXED_DT * MAX_SIM_STEPS);
+      let steps = 0;
+      while (duelMenuAccum >= FIXED_DT && steps < MAX_SIM_STEPS) {
+        stepSimulation(FIXED_DT);
+        duelMenuAccum -= FIXED_DT;
+        steps++;
       }
-    } else lastDuelFrame = now;
+    } else {
+      lastDuelFrame = now;
+      duelMenuAccum = 0;
+    }
     // Thermal frame limiter: 60 FPS max when playing (prevents 120Hz ProMotion double GPU load), 15 FPS when paused on menu!
     const minIntervalMs = isDeployed || cameraOverrideActive ? 15.6 : 64.0;
     const elapsedMs = now - lastFrameTime;
@@ -1245,8 +1361,8 @@ async function bootstrap(): Promise<void> {
     }
 
     const rawDt = elapsedMs * 0.001;
-    lastFrameTime = now - (elapsedMs % minIntervalMs);
-    const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+    lastFrameTime = now;
+    const dt = Math.min(Math.max(rawDt, 0.001), 0.1);
     fpsSmooth = lerp(fpsSmooth, 1 / Math.max(rawDt, 0.001), 0.08);
 
     // Hitch instrumentation: snapshot per-frame work counters at frame start
@@ -1272,8 +1388,19 @@ async function bootstrap(): Promise<void> {
     }
 
     const _perfS0 = perfProbe.active ? performance.now() : 0;
-    if (isDeployed && (!duelRoster || duelBattle)) stepSimulation(dt);
-    else if (!duelBattle && !cameraOverrideActive) controller.update(dt, match.human, world, allTanks, 0);
+    if (isDeployed && (!duelRoster || duelBattle)) {
+      // Fixed-timestep accumulator (dt = 1/60) for 20/30/60/120 Hz physics parity
+      simAccum = Math.min(simAccum + dt, FIXED_DT * MAX_SIM_STEPS);
+      let steps = 0;
+      while (simAccum >= FIXED_DT - 1e-4 && steps < MAX_SIM_STEPS) {
+        stepSimulation(FIXED_DT);
+        simAccum = Math.max(0, simAccum - FIXED_DT);
+        steps++;
+      }
+    } else {
+      simAccum = 0;
+      if (!duelBattle && !cameraOverrideActive) controller.update(dt, match.human, world, allTanks, 0);
+    }
     if (perfProbe.active) perfProbe.simMs += performance.now() - _perfS0;
     const playerTank = match.human;
 
@@ -1411,6 +1538,7 @@ async function bootstrap(): Promise<void> {
     telemetry.baseHealing = playerTank.inBaseHealing;
     telemetry.awaitingRespawnDeploy = match.humanRespawnReady;
     telemetry.selectedRespawnClass = match.selectedHumanClass;
+    telemetry.inDuel = duelActive;
     telemetry.alive = playerTank.alive;
     telemetry.respawnRemaining = playerTank.respawnTimer;
     telemetry.speedKmh = playerTank.speed * 3.6;
@@ -1454,6 +1582,15 @@ async function bootstrap(): Promise<void> {
     const pd = droneManager.playerDrone;
     telemetry.minimap.playerX = pd ? pd.pos.x : playerTank.position.x;
     telemetry.minimap.playerZ = pd ? pd.pos.z : playerTank.position.z;
+
+    if (isDeployed && playerTank.alive && !cameraOverrideActive) {
+      sound.updateSeekerTone(
+        Boolean(lockOnTelemetry && !controller.droneMode),
+        Boolean(lockOnTelemetry?.locked),
+        lockOnTelemetry?.progress ?? 0
+      );
+      sound.updateRwrWarning(Boolean(telemetry.missileWarning));
+    }
 
     if (!cameraOverrideActive) {
       markerLayer.classList.toggle('is-fpv', controller.droneMode);
@@ -1796,9 +1933,9 @@ async function bootstrap(): Promise<void> {
       salvoActive: match.human.salvoInProgress,
     }),
     fastForward: (seconds: number) => {
-      const steps = Math.max(1, Math.round(seconds * 30));
+      const steps = Math.max(1, Math.round(seconds / FIXED_DT));
       for (let i = 0; i < steps; i++) {
-        stepSimulation(1 / 30);
+        stepSimulation(FIXED_DT);
       }
     },
     /** F4b screenshot helper: fires a crafted real takeDamage shot at the
@@ -1894,12 +2031,18 @@ async function bootstrap(): Promise<void> {
     damageShowcaseForTest: () => {
       const t = match.human;
       if (!t.alive) t.respawnAt(t.position.clone(), t.hullYaw);
+      // Move outside base dome so base repair/extinguish does not undo showcase damage
+      if (world.isInsideBaseDome(t.team, t.position)) {
+        const outZ = t.team === 'blue' ? -1180 : 1180;
+        const outY = world.getHeightAt(0, outZ);
+        t.respawnAt(_markerWorldPos.set(0, outY, outZ), t.hullYaw);
+      }
       t.debugDamageModule('track_left', 999);
-      for (let i = 0; i < 4 * 30; i++) stepSimulation(1 / 30); // repair 12 -> ~8 s
+      for (let i = 0; i < 4 * 60; i++) stepSimulation(FIXED_DT); // repair 12 -> ~8 s
       t.debugDamageModule('engine', 999);
       t.debugDamageModule('fuel', 999);   // starts the fire
       t.debugDamageModule('loader', 999); // crew seat out
-      for (let i = 0; i < 2 * 30; i++) stepSimulation(1 / 30); // fire ~2 s in
+      for (let i = 0; i < 2 * 60; i++) stepSimulation(FIXED_DT); // fire ~2 s in
       return {
         alive: t.alive,
         crew: `${t.crewAlive}/${t.crewTotal}`,
@@ -2167,10 +2310,9 @@ async function bootstrap(): Promise<void> {
         //    handicap, so mobility/dispersion penalties must not apply.
         const spawnOK: Record<string, boolean> = {};
         const seenCls = new Set<string>();
-        for (const t2 of allTanks) {
-          if (t2.isHuman) continue;
+        match.forEachTankEver((t2) => {
           const cls = t2.stats.vehicleClass;
-          if (seenCls.has(cls)) continue;
+          if (seenCls.has(cls)) return;
           seenCls.add(cls);
           const od2 = t2.onDestroyed;
           const ok2 = t2.onKillEvent;
@@ -2178,6 +2320,7 @@ async function bootstrap(): Promise<void> {
           t2.onKillEvent = null;
           const home2 = t2.position.clone();
           const yaw2 = t2.hullYaw;
+          const wasEnabled = t2.root.enabled;
           t2.respawnAt(spot, 0);
           (t2 as unknown as { spawnProtect: number }).spawnProtect = 0;
           let modulesOk = true;
@@ -2191,7 +2334,8 @@ async function bootstrap(): Promise<void> {
           t2.onKillEvent = ok2;
           t2.respawnAt(home2, yaw2);
           (t2 as unknown as { spawnProtect: number }).spawnProtect = 0;
-        }
+          setVisible(t2.root, wasEnabled);
+        });
         checks.freshTanksAllOk = seenCls.size === Object.keys(TANK_STATS).length && Object.values(spawnOK).every(Boolean);
         checks._spawnOK = spawnOK;
       } finally {
@@ -2516,16 +2660,23 @@ async function bootstrap(): Promise<void> {
     runThreeAudit: () => {
       const results: Record<string, AuditIssue[]> = {};
       const testClasses: VehicleClass[] = ['normal', 'heavy', 'ifv', 'humvee', 'rocket', 'support', 'aa', 'littlebird', 'apache', 'f22'];
-      for (const cls of testClasses) {
-        const tempTank = new Tank(`audit_${cls}`, 'blue', cls, assets, new Vec3(0, 0, 0), 0, false, 'Audit');
-        results[cls] = auditThreeObject(tempTank.root, {
-          groundY: 0,
-          maxGap: 0.02,
-          camera,
-          checkConnectivity: true,
-          checkInterpenetration: false,
-        });
-        tempTank.dispose();
+      const auditRoot = group('scene_audit_root', scene);
+      try {
+        for (const cls of testClasses) {
+          const tempTank = new Tank(`audit_${cls}`, 'blue', cls, assets, new Vec3(0, 0, 0), 0, false, 'Audit');
+          auditRoot.addChild(tempTank.root);
+          results[cls] = auditThreeObject(tempTank.root, {
+            groundY: 0,
+            maxGap: 0.02,
+            camera,
+            checkConnectivity: true,
+            checkInterpenetration: false,
+          });
+          auditRoot.removeChild(tempTank.root);
+          tempTank.dispose();
+        }
+      } finally {
+        auditRoot.destroy();
       }
       return results;
     },

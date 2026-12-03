@@ -132,6 +132,10 @@ export class DroneEntity {
     const bound = mgr.world.worldHalfSize;
     this.pos.x = clamp(this.pos.x, -bound, bound);
     this.pos.z = clamp(this.pos.z, -bound, bound);
+    if (this.pos.y > 1300) {
+      this.pos.y = 1300;
+      if (this.vel.y > 0) this.vel.y = 0;
+    }
     if (this.checkImpact(mgr)) return;
     if (this.isBot && this.phase === 'fly' && this.airTime >= BOT_FLIGHT_TIME) {
       this.phase = 'fall';
@@ -148,26 +152,56 @@ export class DroneEntity {
 
   private checkImpact(mgr: DroneManager): boolean {
     const { x, y, z } = this.pos;
-    // Enemy Base Energy Dome shield interception (destroys hostile drones at dome boundary with zero blast inside!)
+    const dir = _motion.sub2(this.pos, this._prevPos), length = dir.length();
+    // Enemy Base Energy Dome shield swept interception (destroys hostile drones at dome boundary with zero blast inside!)
     const enemyTeam: Team = this.team === 'blue' ? 'red' : 'blue';
     const dome = mgr.world.getBaseDome?.(enemyTeam);
     if (dome) {
-      const dx = x - dome.x;
-      const dy = Math.max(0, y - dome.y);
-      const dz = z - dome.z;
       const hitR = dome.radius + 0.6;
-      if (dx * dx + dy * dy + dz * dz < hitR * hitR && y >= dome.y - 4) {
-        const dLen = Math.max(0.001, Math.hypot(dx, dy, dz));
-        const nx = dx / dLen;
-        const ny = dy / dLen;
-        const nz = dz / dLen;
+      const px = this._prevPos.x - dome.x;
+      const py = this._prevPos.y - dome.y;
+      const pz = this._prevPos.z - dome.z;
+      const c = px * px + Math.max(0, py) * Math.max(0, py) + pz * pz - hitR * hitR;
+      let hitDome = false;
+      let hx = x, hy = y, hz = z;
+      if (c <= 0 && this._prevPos.y >= dome.y - 4) {
+        hitDome = true;
+        hx = this._prevPos.x; hy = this._prevPos.y; hz = this._prevPos.z;
+      } else if (length > 1e-4) {
+        const invL = 1 / length;
+        const dx = dir.x * invL, dy = dir.y * invL, dz = dir.z * invL;
+        const cFull = px * px + py * py + pz * pz - hitR * hitR;
+        const b = px * dx + py * dy + pz * dz;
+        const disc = b * b - cFull;
+        if (b < 0 && disc >= 0) {
+          const t = -b - Math.sqrt(disc);
+          if (t >= 0 && t <= length) {
+            const iy = this._prevPos.y + dy * t;
+            if (iy >= dome.y - 4) {
+              hitDome = true;
+              hx = this._prevPos.x + dx * t;
+              hy = iy;
+              hz = this._prevPos.z + dz * t;
+            }
+          }
+        }
+      }
+      if (!hitDome) {
+        const ex = x - dome.x, ey = Math.max(0, y - dome.y), ez = z - dome.z;
+        if (ex * ex + ey * ey + ez * ez < hitR * hitR && y >= dome.y - 4) {
+          hitDome = true;
+        }
+      }
+      if (hitDome) {
+        const rx = hx - dome.x, ry = Math.max(0, hy - dome.y), rz = hz - dome.z;
+        const dLen = Math.max(0.001, Math.hypot(rx, ry, rz));
+        const nx = rx / dLen, ny = ry / dLen, nz = rz / dLen;
         this.pos.set(dome.x + nx * dome.radius, Math.max(dome.y + 0.2, dome.y + ny * dome.radius), dome.z + nz * dome.radius);
         mgr.interceptByDome(this, _tmp.set(nx, ny, nz));
         return true;
       }
     }
     const ground = mgr.world.getHeightAt(x, z), depth = mgr.world.getWaterDepthAt(x, z), surface = ground + depth;
-    const dir = _motion.sub2(this.pos, this._prevPos), length = dir.length();
     const surfaceDist = y <= surface + 0.12
       ? length * clamp((this._prevPos.y - surface - 0.12) / Math.max(0.001, this._prevPos.y - y), 0, 1)
       : Infinity;
@@ -176,7 +210,7 @@ export class DroneEntity {
     let hitTank: TankEntity | null = null;
     if (length > 0.001) {
       for (const tank of mgr.allTanks) {
-        if (!tank.alive || (tank === this.operator && this.airTime < 1.3)) continue;
+        if (!tank.alive || tank.team === this.team) continue;
         const dist = intersectSegmentTank(this._prevPos, dir, length, tank, 0.12, _tankCenter);
         if (dist !== null && dist < contactDist) { contactDist = dist; hitTank = tank; }
       }
@@ -202,8 +236,9 @@ export class DroneEntity {
     if (input.up) this.speed = Math.min(this.speed + 26 * dt, PLAYER_MAX_SPEED);
     else if (input.down) this.speed = Math.max(this.speed - 26 * dt, PLAYER_MIN_SPEED);
     else this.speed += (PLAYER_DEFAULT_SPEED - this.speed) * (1 - Math.exp(-1.5 * dt));
-    const bankT = clamp(-turn / dt * 0.35, -0.5, 0.5);
-    this.roll += (bankT - this.roll) * (1 - Math.exp(-6 * dt));
+    const safeDt = Math.max(dt, 1e-4);
+    const bankT = dt > 1e-5 ? clamp(-turn / safeDt * 0.35, -0.5, 0.5) : 0;
+    this.roll += (bankT - this.roll) * (1 - Math.exp(-6 * safeDt));
     this.forward(_fwd);
     this.vel.copy(_fwd).mulScalar(this.speed);
   }
@@ -240,7 +275,8 @@ export class DroneEntity {
       const targetSpeed = dive ? 48 * 0.6 : BOT_SPEED;
       this.speed += (targetSpeed - this.speed) * (1 - Math.exp(-1.8 * dt));
     }
-    this.roll = damp(this.roll, clamp(-yawStep / dt * 0.2, -0.4, 0.4), 6, dt);
+    const safeDt = Math.max(dt, 1e-4);
+    this.roll = damp(this.roll, dt > 1e-5 ? clamp(-yawStep / safeDt * 0.2, -0.4, 0.4) : 0, 6, safeDt);
     this.forward(_fwd);
     this.vel.copy(_fwd).mulScalar(this.speed);
   }
@@ -428,7 +464,9 @@ export class DroneManager {
     let nearTank = false;
     for (const t of this.allTanks) {
       if (!t.alive || t.team === d.team) continue;
-      const dist = t.getCenterMassWorld(_tmp).distance(pos), hullRadius = t.stats.collisionRadius + 1.4;
+      const center = t.getCenterMassWorld(_tmp);
+      if (this.world.isInsideBaseDome?.(t.team, center) && !this.world.isInsideBaseDome(t.team, pos)) continue;
+      const dist = center.distance(pos), hullRadius = t.stats.collisionRadius + 1.4;
       if (dist > blastRadius + hullRadius) continue;
       nearTank = true;
       const fall = Math.max(0, 1 - Math.max(0, dist - hullRadius) / blastRadius);

@@ -391,8 +391,8 @@ export class World implements TerrainQuery {
     const redRunLat = Math.abs(x + 68);
     if (redRunLat < 34 && z <= BASE_RED_Z + 105 && z >= BASE_RED_Z - 265) {
       const latW = 1 - smoothstep(18, 34, redRunLat);
-      const longW = smoothstep(BASE_RED_Z + 105, BASE_RED_Z + 72, z)
-        * (1 - smoothstep(BASE_RED_Z - 225, BASE_RED_Z - 265, z));
+      const longW = (1 - smoothstep(BASE_RED_Z + 72, BASE_RED_Z + 105, z))
+        * smoothstep(BASE_RED_Z - 265, BASE_RED_Z - 225, z);
       w = Math.max(w, latW * longW);
     }
     // Smooth central gate approaches extending out along NS highway
@@ -405,8 +405,8 @@ export class World implements TerrainQuery {
         w = Math.max(w, latW * blueGate);
       }
       if (z <= BASE_RED_Z + 30 && z >= BASE_RED_Z - 210) {
-        const redGate = smoothstep(BASE_RED_Z + 30, BASE_RED_Z, z)
-          * (1 - smoothstep(BASE_RED_Z - 160, BASE_RED_Z - 210, z));
+        const redGate = (1 - smoothstep(BASE_RED_Z, BASE_RED_Z + 30, z))
+          * smoothstep(BASE_RED_Z - 210, BASE_RED_Z - 160, z);
         w = Math.max(w, latW * redGate);
       }
     }
@@ -1613,10 +1613,6 @@ export class World implements TerrainQuery {
         varying vec2 vWaterUv;
         varying float vWaterDepth;
         varying vec3 vWaterWorld;
-        float wFoamVal = 0.0;
-        float wRippleVal = 0.0;
-        float wFresnelVal = 0.02;
-        float wNoVVal = 1.0;
         vec3 waterWaveGrad(vec2 uv, float t, float detailFade) {
           vec2 p1 = uv * 0.42 - vec2(t * 1.15, t * 0.14);
           vec2 p2 = vec2(uv.x * 0.78 - uv.y * 0.62, uv.x * 0.62 + uv.y * 0.78) * 0.68 - vec2(t * 0.72, -t * 0.48);
@@ -1626,50 +1622,63 @@ export class World implements TerrainQuery {
           float dx = cos(p1.x) * 0.42 + cos(p2.x * 1.7) * 0.65 + cos(uv.x * 3.1 - t * 2.8 + uv.y * 1.9) * 0.55 * detailFade;
           float dz = cos(p1.y * 1.3) * 0.35 - sin(p2.y * 1.4) * 0.50 - sin(uv.y * 2.7 + t * 2.1) * 0.45 * detailFade;
           return vec3(dx, dz, w1 * 0.45 + w2 * 0.35 + w3 * 0.25);
+        }
+        float waterFoam(vec2 uv, float depth, float ripple, float t, float detailFade) {
+          vec2 flow = uv - vec2(t * 1.05, 0.0);
+          float shoreBand = smoothstep(0.015, 0.085, depth) * (1.0 - smoothstep(0.095, 0.32, depth));
+          float foamFleck = sin(flow.x * 2.1 + ripple * 1.8) * sin(flow.x * 0.85 - flow.y * 3.4);
+          float shoreFoam = shoreBand * smoothstep(0.16, 0.78, foamFleck + ripple * 0.25) * 0.56;
+          float rapidFoam = smoothstep(0.52, 0.92, ripple) * smoothstep(0.12, 0.45, depth) * 0.14 * detailFade;
+          return clamp(shoreFoam + rapidFoam, 0.0, 0.72);
         }`,
       albedo: `
         if (vWaterDepth <= 0.0) discard;
         float wFade = 1.0 - smoothstep(0.18, 0.85, length(fwidth(vWaterUv)));
         vec3 wGrad = waterWaveGrad(vWaterUv, uTime, wFade);
-        wRippleVal = wGrad.z;
+        float wRipple = wGrad.z;
         vec3 wNorm = normalize(vec3(-wGrad.x * 0.22, 1.0, -wGrad.y * 0.22));
         vec3 wView = normalize(view_position - vWaterWorld);
-        wNoVVal = clamp(abs(dot(wNorm, wView)), 0.0, 1.0);
-        wFresnelVal = 0.0204 + 0.9796 * pow(1.0 - wNoVVal, 5.0);
+        float wNoV = clamp(abs(dot(wNorm, wView)), 0.0, 1.0);
+        float wFresnel = 0.0204 + 0.9796 * pow(1.0 - wNoV, 5.0);
 
         // Beer-Lambert depth absorption: clear olive-amber shallows -> deep emerald-teal channel
         vec3 absorb = exp(-vec3(2.45, 1.12, 1.36) * max(vWaterDepth, 0.0));
         vec3 shallowTint = vec3(0.145, 0.122, 0.064);
         vec3 deepTint = vec3(0.014, 0.058, 0.056);
         vec3 bodyCol = mix(deepTint, shallowTint, clamp(absorb.g, 0.0, 1.0));
-        bodyCol *= (1.0 + wRippleVal * 0.09);
+        bodyCol *= (1.0 + wRipple * 0.09);
 
         // Schlick Fresnel sky reflection + sun specular glint
         vec3 reflDir = reflect(-wView, wNorm);
-        vec3 skyRefl = mix(vec3(0.46, 0.58, 0.68), vec3(0.16, 0.36, 0.60), clamp(reflDir.y * 1.9 + wRippleVal * 0.18, 0.0, 1.0));
+        vec3 skyRefl = mix(vec3(0.46, 0.58, 0.68), vec3(0.16, 0.36, 0.60), clamp(reflDir.y * 1.9 + wRipple * 0.18, 0.0, 1.0));
         vec3 sunDir = normalize(vec3(110.0, 145.0, -85.0));
         vec3 halfVec = normalize(sunDir + wView);
         float sunGlint = pow(max(dot(wNorm, halfVec), 0.0), 150.0) * (0.65 + 0.35 * wFade);
-        vec3 waterCol = mix(bodyCol, skyRefl, clamp(wFresnelVal * 0.72, 0.0, 0.84)) + vec3(1.18, 1.08, 0.90) * sunGlint * 1.05;
+        vec3 waterCol = mix(bodyCol, skyRefl, clamp(wFresnel * 0.72, 0.0, 0.84)) + vec3(1.18, 1.08, 0.90) * sunGlint * 1.05;
 
-        // Animated shoreline & mid-channel rapid foam
-        vec2 flow = vWaterUv - vec2(uTime * 1.05, 0.0);
-        float shoreBand = smoothstep(0.015, 0.085, vWaterDepth) * (1.0 - smoothstep(0.095, 0.32, vWaterDepth));
-        float foamFleck = sin(flow.x * 2.1 + wRippleVal * 1.8) * sin(flow.x * 0.85 - flow.y * 3.4);
-        float shoreFoam = shoreBand * smoothstep(0.16, 0.78, foamFleck + wRippleVal * 0.25) * 0.56;
-        float rapidFoam = smoothstep(0.52, 0.92, wRippleVal) * smoothstep(0.12, 0.45, vWaterDepth) * 0.14 * wFade;
-        wFoamVal = clamp(shoreFoam + rapidFoam, 0.0, 0.72);
-        dAlbedo = mix(waterCol, vec3(0.76, 0.80, 0.78), wFoamVal);`,
+        float wFoam = waterFoam(vWaterUv, vWaterDepth, wRipple, uTime, wFade);
+        dAlbedo = mix(waterCol, vec3(0.76, 0.80, 0.78), wFoam);`,
       opacity: `
+        if (vWaterDepth <= 0.0) discard;
         #ifdef FORWARD_PASS
-          float wAbsorb = 1.0 - exp(-1.82 * vWaterDepth / max(0.24, wNoVVal));
-          float wBaseAlpha = (1.0 - (1.0 - wAbsorb) * (1.0 - wFresnelVal)) * smoothstep(0.0, 0.11, vWaterDepth);
-          dAlpha = clamp(max(wBaseAlpha, wFoamVal * 0.92), 0.0, 0.98);
+          float oFade = 1.0 - smoothstep(0.18, 0.85, length(fwidth(vWaterUv)));
+          vec3 oGrad = waterWaveGrad(vWaterUv, uTime, oFade);
+          vec3 oNorm = normalize(vec3(-oGrad.x * 0.22, 1.0, -oGrad.y * 0.22));
+          vec3 oView = normalize(view_position - vWaterWorld);
+          float oNoV = clamp(abs(dot(oNorm, oView)), 0.0, 1.0);
+          float oFresnel = 0.0204 + 0.9796 * pow(1.0 - oNoV, 5.0);
+          float oFoam = waterFoam(vWaterUv, vWaterDepth, oGrad.z, uTime, oFade);
+          float wAbsorb = 1.0 - exp(-1.82 * vWaterDepth / max(0.24, oNoV));
+          float wBaseAlpha = (1.0 - (1.0 - wAbsorb) * (1.0 - oFresnel)) * smoothstep(0.0, 0.11, vWaterDepth);
+          dAlpha = clamp(max(wBaseAlpha, oFoam * 0.92), 0.0, 0.98);
         #else
           dAlpha = clamp(smoothstep(0.0, 0.11, vWaterDepth), 0.0, 1.0);
         #endif`,
       gloss: `
-        dGlossiness = clamp(0.92 - 0.03 * abs(wRippleVal) - wFoamVal * 0.48, 0.20, 0.96);`,
+        float gFade = 1.0 - smoothstep(0.18, 0.85, length(fwidth(vWaterUv)));
+        vec3 gGrad = waterWaveGrad(vWaterUv, uTime, gFade);
+        float gFoam = waterFoam(vWaterUv, vWaterDepth, gGrad.z, uTime, gFade);
+        dGlossiness = clamp(0.92 - 0.03 * abs(gGrad.z) - gFoam * 0.48, 0.20, 0.96);`,
     });
 
     for (const r of this.rivers) {
@@ -2354,7 +2363,7 @@ export class World implements TerrainQuery {
       }
 
       prevT = clampedT;
-      t += 3.8 + clampedT * 0.022;
+      t += Math.min(8.0, 3.8 + clampedT * 0.015);
     }
 
     if (!hitKind) return null;

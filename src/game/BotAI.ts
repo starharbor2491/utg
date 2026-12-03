@@ -80,6 +80,8 @@ interface BotBrain {
   losClearCached: boolean;
   mgCycleTimer: number;
   rocketSolveTimer: number;
+  cachedRocketAim: Vec3;
+  hasRocketAim: boolean;
 
   smoothedMoveYaw: number;
   stuckAccum: number;
@@ -163,7 +165,9 @@ export class BotAIManager {
         losScanTimer: seed * 0.1,
         losClearCached: true,
         mgCycleTimer: seed * 2.5,
-        rocketSolveTimer: seed * 0.5,
+        rocketSolveTimer: 0,
+        cachedRocketAim: new Vec3(),
+        hasRocketAim: false,
         smoothedMoveYaw: bot.hullYaw,
         stuckAccum: 0,
         unstuckTimer: 0,
@@ -367,6 +371,11 @@ export class BotAIManager {
 
     if (chosen !== brain.target) {
       brain.target = chosen;
+      brain.losClearCached = false;
+      brain.losScanTimer = 0;
+      brain.losLockTimer = 0;
+      brain.rocketSolveTimer = 0;
+      brain.hasRocketAim = false;
       if (chosen) {
         brain.smoothedTargetVel.copy(chosen.velocity);
         brain.lastTargetPos.copy(chosen.position);
@@ -600,6 +609,10 @@ export class BotAIManager {
         brain.unstuckTimer = 0;
         brain.smoothedMoveYaw = bot.hullYaw;
         brain.target = null;
+        brain.losClearCached = false;
+        brain.losScanTimer = 0;
+        brain.rocketSolveTimer = 0;
+        brain.hasRocketAim = false;
         this._pickAdvanceWaypoint(brain, bot, world);
       }
 
@@ -650,6 +663,11 @@ export class BotAIManager {
           tdx * tdx + tdz * tdz > TARGET_DROP_RANGE * TARGET_DROP_RANGE
         ) {
           brain.target = null;
+          brain.losClearCached = false;
+          brain.losScanTimer = 0;
+          brain.losLockTimer = 0;
+          brain.rocketSolveTimer = 0;
+          brain.hasRocketAim = false;
           target = null;
         }
       }
@@ -862,39 +880,75 @@ export class BotAIManager {
         const desVx = gDist > 1 ? (gdx / gDist) * desSpd : 0;
         const desVz = gDist > 1 ? (gdz / gDist) * desSpd : 0;
 
-        // Keep safe altitude above terrain & ahead ridges/buildings
-        const hNow = world.getHeightAt(bot.position.x, bot.position.z) + (world.getWaterDepthAt?.(bot.position.x, bot.position.z) ?? 0);
-        const hAhead = world.getHeightAt(
-          clamp(bot.position.x + bot.velocity.x * 1.4, -airLim, airLim),
-          clamp(bot.position.z + bot.velocity.z * 1.4, -airLim, airLim)
+        // Keep safe altitude above terrain ridges, water & nearby buildings/towers
+        const sampleFloor = (sx: number, sz: number) => {
+          const cx = clamp(sx, -airLim, airLim);
+          const cz = clamp(sz, -airLim, airLim);
+          return world.getHeightAt(cx, cz) + (world.getWaterDepthAt?.(cx, cz) ?? 0);
+        };
+        const hNow = sampleFloor(bot.position.x, bot.position.z);
+        const dirGoalX = gDist > 1 ? gdx / gDist : Math.sin(bot.hullYaw);
+        const dirGoalZ = gDist > 1 ? gdz / gDist : Math.cos(bot.hullYaw);
+        let maxFloor = Math.max(
+          hNow,
+          sampleFloor(bot.position.x + bot.velocity.x * 1.0, bot.position.z + bot.velocity.z * 1.0),
+          sampleFloor(bot.position.x + bot.velocity.x * 2.4, bot.position.z + bot.velocity.z * 2.4),
+          sampleFloor(bot.position.x + dirGoalX * 32, bot.position.z + dirGoalZ * 32),
+          sampleFloor(bot.position.x + dirGoalX * 70, bot.position.z + dirGoalZ * 70)
         );
-        const cruiseAgl = (bot.stats.vehicleClass === 'apache' ? 46 : 36) + brain.seed * 12;
-        const targetAlt = Math.max(hNow, hAhead) + cruiseAgl;
-        const agl = bot.position.y - hNow;
+        // Check nearby buildings/towers so bots climb cleanly over base hangars & ATC towers
+        let obsCount = 0;
+        let obsList: readonly ObstacleCollider[];
+        if (world.queryObstaclesCircle) {
+          obsCount = world.queryObstaclesCircle(bot.position.x, bot.position.z, 52, this._nearObstacles);
+          obsList = this._nearObstacles;
+        } else {
+          obsList = world.getObstacles();
+          obsCount = obsList.length;
+        }
+        let maxObstacleTop = -Infinity;
+        for (let oi = 0; oi < obsCount; oi++) {
+          const obs = obsList[oi];
+          if (obs.destroyed || obs.lightCover) continue;
+          const odx = obs.x - bot.position.x;
+          const odz = obs.z - bot.position.z;
+          const pad = obs.radius + 26;
+          if (odx * odx + odz * odz < pad * pad) {
+            const top = obs.y + obs.height;
+            if (top > maxObstacleTop) maxObstacleTop = top;
+          }
+        }
+        if (maxObstacleTop > maxFloor) maxFloor = maxObstacleTop;
 
-        // Climb cleanly before pitching aggressively forward on takeoff
-        const takeoffGain = clamp((agl - 6) / 14, 0, 1);
+        const cruiseAgl = (bot.stats.vehicleClass === 'apache' ? 48 : 38) + brain.seed * 12;
+        const targetAlt = Math.min(1220, maxFloor + cruiseAgl);
+        const agl = bot.position.y - hNow;
+        const clearanceBelow = bot.position.y - maxFloor;
+
+        // Climb vertically first until well clear of ground & buildings, and cap tilt safely below ROTOR STRIKE (< 0.28 rad)
+        const takeoffGain = clamp((clearanceBelow - 10) / 14, 0, 1);
         const sinH = Math.sin(bot.hullYaw), cosH = Math.cos(bot.hullYaw);
         const errVx = desVx - bot.velocity.x;
         const errVz = desVz - bot.velocity.z;
         const errFwd = errVx * sinH + errVz * cosH;
         const errSide = errVx * cosH - errVz * sinH;
 
-        const maxTilt = 0.34 * takeoffGain;
-        const desPitch = clamp(errFwd * 0.022, -maxTilt, maxTilt);
-        const desRoll = clamp(-errSide * 0.022, -maxTilt, maxTilt);
+        const maxTilt = 0.28 * takeoffGain;
+        const desPitch = clamp(errFwd * 0.018, -maxTilt, maxTilt);
+        const desRoll = clamp(-errSide * 0.018, -maxTilt, maxTilt);
 
         const maxCyclicStep = 1.6 * safeDt;
-        intent.flightPitchDelta = clamp(wrapAnglePi(desPitch - curPitch) * Math.min(1, 5.5 * safeDt), -maxCyclicStep, maxCyclicStep);
-        intent.flightRollDelta = clamp(wrapAnglePi(desRoll - curRoll) * Math.min(1, 5.5 * safeDt), -maxCyclicStep, maxCyclicStep);
+        const levelGain = clearanceBelow < 14 ? 8.5 : 5.5;
+        intent.flightPitchDelta = clamp(wrapAnglePi(desPitch - curPitch) * Math.min(1, levelGain * safeDt), -maxCyclicStep, maxCyclicStep);
+        intent.flightRollDelta = clamp(wrapAnglePi(desRoll - curRoll) * Math.min(1, levelGain * safeDt), -maxCyclicStep, maxCyclicStep);
         intent.flightYaw = target ? yawToTarget : Math.atan2(gdx, gdz);
         intent.throttle = 0;
         intent.steer = 0;
         intent.brake = false;
 
-        const desVy = clamp((targetAlt - bot.position.y) * 0.85, -7, 13);
-        const cosTilt = Math.max(0.6, Math.cos(curPitch) * Math.cos(curRoll));
-        const desThrottle = clamp((9.81 + (desVy - bot.velocity.y) * 1.6) / (23 * cosTilt), 0.2, 1.0);
+        const desVy = clearanceBelow < 12 ? 9.5 : clamp((targetAlt - bot.position.y) * 0.85, -6, 13);
+        const cosTilt = Math.max(0.7, Math.cos(curPitch) * Math.cos(curRoll));
+        const desThrottle = clamp((9.81 + (desVy - bot.velocity.y) * 1.75) / (23 * cosTilt), agl < 16 ? 0.55 : 0.24, 1.0);
         intent.collectiveAdjust = clamp((desThrottle - curCol) / Math.max(0.04, safeDt * 0.9), -1, 1);
       } else if (brain.unstuckTimer > 0) {
         intent.flightYaw = undefined;
@@ -950,7 +1004,7 @@ export class BotAIManager {
         }
 
         // Anti-stuck detector: if commanding drive for > 1.8s with speed < 0.6 m/s, execute reverse recovery
-        if (Math.abs(intent.throttle) > 0.35 && Math.abs(bot.speed) < 0.6) {
+        if (Math.abs(intent.throttle) > 0.20 && Math.abs(bot.speed) < 0.6) {
           brain.stuckAccum += safeDt;
           if (brain.stuckAccum > 1.8) {
             brain.stuckAccum = 0;
@@ -991,9 +1045,9 @@ export class BotAIManager {
       const dualWeapon = Boolean(bot.stats.hasMainCannon && bot.stats.salvoSize && bot.stats.hasCoaxMG);
       if (bot.stats.salvoSize && !dualWeapon) {
         // Rocket artillery: re-solve launch pitch (bisection on the shared
-        // projectile sim) at most every 0.5s, then aim along that solution.
+        // projectile sim) at most every 0.5s, holding the solved aim point between solves.
         brain.rocketSolveTimer -= safeDt;
-        if (brain.rocketSolveTimer <= 0) {
+        if (brain.rocketSolveTimer <= 0 || !brain.hasRocketAim) {
           brain.rocketSolveTimer = 0.5;
           const spec = bot.activeShell.rocket ? bot.activeShell : bot.stats.shells[0];
           solveRocketAim(
@@ -1003,12 +1057,11 @@ export class BotAIManager {
             spec,
             bot.stats.gunMinPitch,
             bot.stats.gunMaxPitch,
-            this._aimPoint
+            brain.cachedRocketAim
           );
-        } else {
-          // Keep last solution: aim along current bore toward predicted point
-          this._aimPoint.copy(this._muzzlePos).addScaled(this._muzzleDir, 160);
+          brain.hasRocketAim = true;
         }
+        this._aimPoint.copy(brain.cachedRocketAim);
       } else {
         // Iterative lead + gravity drop solver (dual-weapon classes lead with their rapid gun)
         const leadSpeed = dualWeapon ? bot.stats.shells[1].muzzleSpeed : bot.stats.shellMuzzleSpeed;
